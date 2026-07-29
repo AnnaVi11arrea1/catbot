@@ -1,0 +1,2068 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Catbot 3D — Cyber-Feline Unit P-V6</title>
+<link rel="icon" type="image/png" href="/icon-192.png">
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  html, body { height: 100%; overflow: hidden; background: transparent; }
+  body {
+    font-family: 'Segoe UI', system-ui, sans-serif;
+    color: #e8eaf6; user-select: none; -webkit-user-select: none;
+  }
+  #scene { position: fixed; inset: 0; display: block; touch-action: none; }
+
+  /* ---------- HUD ---------- */
+  #hud {
+    position: fixed; top: 12px; left: 14px; z-index: 5; pointer-events: none;
+  }
+  #hud h1 { font-size: 15px; letter-spacing: .12em; color: #bd93f9;
+            text-shadow: 0 0 14px rgba(189,147,249,.6); }
+  #hud .sub { font-size: 10px; color: #8890b5; letter-spacing: .2em; }
+
+  #buttons {
+    position: fixed; top: 12px; right: 12px; z-index: 5;
+    display: flex; flex-direction: column; gap: 8px; align-items: flex-end;
+  }
+  #buttons button {
+    background: rgba(22,27,48,.85); color: #e8eaf6; border: 1px solid rgba(139,233,253,.3);
+    border-radius: 20px; padding: 7px 14px; font-size: 13px; cursor: pointer;
+    font-family: inherit; backdrop-filter: blur(4px); transition: all .15s;
+  }
+  #buttons button:hover { border-color: #8be9fd; box-shadow: 0 0 12px rgba(139,233,253,.35); }
+  #buttons button.on { background: rgba(139,233,253,.22); border-color: #8be9fd; }
+  #btnSmash { display: none; }
+
+  #status {
+    position: fixed; bottom: 14px; left: 50%; transform: translateX(-50%); z-index: 5;
+    background: rgba(22,27,48,.88); border: 1px solid #3a5f6f; border-radius: 16px;
+    padding: 5px 16px; font-size: 12px; color: #c9cff0; white-space: nowrap;
+    transition: border-color .4s;
+  }
+  #hint {
+    position: fixed; bottom: 44px; left: 50%; transform: translateX(-50%); z-index: 4;
+    font-size: 11px; color: #5a628a; white-space: nowrap; pointer-events: none;
+    transition: opacity 1s;
+  }
+  /* ---------- 🎨 Studio panel (customizer + voice picker) ---------- */
+  #studio {
+    position: fixed; top: 54px; right: 12px; z-index: 6; width: 218px;
+    max-height: calc(100vh - 80px); overflow-y: auto;
+    background: rgba(16,20,38,.94); border: 1px solid rgba(139,233,253,.35);
+    border-radius: 14px; padding: 12px 14px; backdrop-filter: blur(6px);
+  }
+  #studio h2 { font-size: 13px; color: #8be9fd; letter-spacing: .06em;
+               margin-bottom: 8px; text-align: center; }
+  #studio .srow { display: flex; align-items: center; gap: 8px; margin: 6px 0; }
+  #studio label { font-size: 11px; color: #c9cff0; width: 52px; flex-shrink: 0; }
+  #studio input[type=range] { flex: 1; accent-color: #8be9fd; }
+  #studio input[type=color] { width: 44px; height: 24px; border: none;
+    background: none; padding: 0; cursor: pointer; }
+  #studio select {
+    flex: 1; background: #232a4d; color: #e8eaf6; font-size: 12px;
+    border: 1px solid rgba(139,233,253,.3); border-radius: 6px; padding: 3px 6px;
+  }
+  #studio .sfoot { display: flex; gap: 8px; justify-content: center; margin-top: 10px; }
+  #studio .sfoot button {
+    background: #232a4d; color: #e8eaf6; border: 1px solid rgba(139,233,253,.3);
+    border-radius: 12px; padding: 4px 12px; font-size: 12px; cursor: pointer;
+  }
+  #studio .sfoot button:hover { border-color: #8be9fd; }
+
+  body.pet #hud, body.pet #hint, body.pet #buttons { display: none; }
+  body.pet #status { bottom: 4px; font-size: 10px; padding: 3px 10px;
+                     background: rgba(11,14,23,.75); cursor: pointer; }
+  body.pet #studio { top: 8px; right: 6px; width: 196px; font-size: 11px;
+                     max-height: calc(100vh - 40px); }
+</style>
+</head>
+<body>
+<canvas id="scene"></canvas>
+<div id="hud">
+  <h1>CYBER-FELINE UNIT</h1>
+  <div class="sub">PROTOTYPE-V6 · ONLINE</div>
+</div>
+<div id="buttons">
+  <button id="btnPet">🐾 pet</button>
+  <button id="btnSaber">⚔️ saber</button>
+  <button id="btnSmash">💥 smash</button>
+  <button id="btnStudio">🎨 style</button>
+  <button id="btnView" class="full-only">🔄 view</button>
+</div>
+<div id="studio" hidden></div>
+<div id="hint">drag to orbit · scroll to zoom · click the cat to pet · double-click = saber</div>
+<div id="status">=^.^= booting…</div>
+
+<script type="importmap">
+{ "imports": { "three": "./vendor/three.module.js" } }
+</script>
+<script type="module">
+import * as THREE from 'three';
+import { OrbitControls } from './vendor/OrbitControls.js';
+import { RoomEnvironment } from './vendor/RoomEnvironment.js';
+
+const PARAMS = new URLSearchParams(location.search);
+const PET_MODE = PARAMS.has('pet');
+const CLEAR = PARAMS.has('clear');        // Electron shell: true transparency
+const SHOT = PARAMS.has('shot');          // QA screenshots: no blink, fixed pose
+const LID = PARAMS.has('lid') ? +PARAMS.get('lid') : null;   // QA: freeze the blink
+if (PET_MODE) document.body.classList.add('pet');
+
+/* ============================================================ look config
+   Live-synced with the Catbot Studio editor (catbot_look.json via /api/look).
+   Falls back to blueprint colors when the server isn't reachable.          */
+const LOOK = { fur: '#9a7bd8', eye: '#b388ff', width: 1.0, height: 1.0,
+               ear: 1.0, ear_width: 1.0, pupil: 1.0, hat: 'none',
+               acc: 'none', acc_color: '#2affd5' };
+const HATS = ['none', 'party', 'wizard', 'crown', 'top hat', 'beanie', 'bow',
+              'halo', 'mohawk', 'propeller', 'space helmet', 'cowboy'];
+const ACCS = ['none', 'neon collar', 'cyber visor', 'ear rings',
+              'tail rings', 'neon claws'];
+const VOICES = ['af_heart', 'af_bella', 'af_nicole', 'af_sky', 'af_sarah',
+                'bf_emma', 'bf_isabella', 'am_michael', 'elevenlabs'];
+
+const STATE_GLOW = { loading: '#8890b5', asleep: '#3a5f6f', engaged: '#8be9fd',
+                     thinking: '#ff79c6', speaking: '#7bffb2', error: '#ff5555',
+                     off: '#555b77', unknown: '#ff79c6' };
+const STATE_TEXT = {
+  off: '⏸ paused', loading: '🎙 waking up my ears…',
+  asleep: '😴 say “Catbot Engage”', engaged: '👂 listening — just talk!',
+  thinking: '💭 thinking…', speaking: '🗣 speaking…', error: '⚠ voice hiccup',
+  unknown: '=^.^= Cyber-Feline Unit P-V6' };
+let voiceState = 'unknown';
+
+/* ============================================================ helpers */
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+const col = c => new THREE.Color(c);
+const TAU = Math.PI * 2;
+
+function shade(hex, f) {           // darken(<1) / lighten(>1) a color
+  const c = col(hex);
+  if (f <= 1) c.multiplyScalar(f);
+  else c.lerp(col('#ffffff'), f - 1);
+  return c;
+}
+
+/* ---------- procedural textures ---------- */
+function stripeTexture(fur) {
+  const cv = document.createElement('canvas'); cv.width = cv.height = 512;
+  const g = cv.getContext('2d');
+  const base = col(fur), dark = shade(fur, 0.62), light = shade(fur, 1.35);
+  g.fillStyle = `#${base.getHexString()}`; g.fillRect(0, 0, 512, 512);
+  // soft belly lightening at the bottom of the map
+  const grad = g.createLinearGradient(0, 300, 0, 512);
+  grad.addColorStop(0, 'rgba(0,0,0,0)');
+  grad.addColorStop(1, `rgba(${light.r*255|0},${light.g*255|0},${light.b*255|0},.5)`);
+  g.fillStyle = grad; g.fillRect(0, 300, 512, 212);
+  // wavy tabby stripes — soft, like the reference kitten
+  g.strokeStyle = `rgba(${dark.r*255|0},${dark.g*255|0},${dark.b*255|0},.32)`;
+  g.lineCap = 'round';
+  for (let i = 0; i < 5; i++) {
+    const y = 50 + i * 95 + Math.random() * 20;
+    g.lineWidth = 22 + Math.random() * 16;
+    g.beginPath();
+    for (let x = -20; x <= 532; x += 32) {
+      const yy = y + Math.sin(x / 55 + i * 2.1) * 14 + Math.sin(x / 23 + i) * 5;
+      x === -20 ? g.moveTo(x, yy) : g.lineTo(x, yy);
+    }
+    g.stroke();
+  }
+  // fine fur grain
+  g.globalAlpha = .05;
+  for (let i = 0; i < 1200; i++) {
+    g.fillStyle = Math.random() > .5 ? '#ffffff' : '#000000';
+    g.fillRect(Math.random() * 512, Math.random() * 512, 1.5, 4);
+  }
+  g.globalAlpha = 1;
+  const t = new THREE.CanvasTexture(cv);
+  t.wrapS = t.wrapT = THREE.RepeatWrapping;
+  t.colorSpace = THREE.SRGBColorSpace;
+  return t;
+}
+
+function furNoiseTexture() {        // alpha map for fur shells
+  const cv = document.createElement('canvas'); cv.width = cv.height = 256;
+  const g = cv.getContext('2d');
+  g.fillStyle = '#000'; g.fillRect(0, 0, 256, 256);
+  // dense hair follicles: a bright core that fades out, so raising alphaTest
+  // per shell keeps only the densest cores → naturally tapering hair tips
+  for (let i = 0; i < 9000; i++) {
+    const x = Math.random() * 256, y = Math.random() * 256;
+    const r = .7 + Math.random() * 1.8;
+    const a = .55 + Math.random() * .45;
+    const gr = g.createRadialGradient(x, y, 0, x, y, r);
+    gr.addColorStop(0, `rgba(255,255,255,${a})`);
+    gr.addColorStop(1, 'rgba(255,255,255,0)');
+    g.fillStyle = gr;
+    g.beginPath(); g.arc(x, y, r, 0, 7); g.fill();
+  }
+  const t = new THREE.CanvasTexture(cv);
+  t.wrapS = t.wrapT = THREE.RepeatWrapping; t.repeat.set(4, 4);
+  return t;
+}
+
+function pcbTexture() {
+  /* circuit-board traces for the cybernetic limb: right-angle runs with
+     solder pads, used as both emissiveMap and alphaMap so only the glowing
+     copper shows over the metal */
+  const cv = document.createElement('canvas'); cv.width = 256; cv.height = 256;
+  const g = cv.getContext('2d');
+  g.fillStyle = '#000'; g.fillRect(0, 0, 256, 256);
+  g.strokeStyle = '#fff'; g.fillStyle = '#fff';
+  g.lineWidth = 3; g.lineCap = 'square';
+  for (let i = 0; i < 22; i++) {
+    let x = Math.random() * 256, y = Math.random() * 256;
+    g.beginPath(); g.moveTo(x, y);
+    const steps = 2 + (Math.random() * 3 | 0);
+    for (let s2 = 0; s2 < steps; s2++) {           // PCB traces turn at 90°/45°
+      const len = 18 + Math.random() * 42;
+      const dir = [[1, 0], [0, 1], [-1, 0], [0, -1], [1, 1], [-1, 1]][Math.random() * 6 | 0];
+      x = clamp(x + dir[0] * len, 4, 252); y = clamp(y + dir[1] * len, 4, 252);
+      g.lineTo(x, y);
+    }
+    g.stroke();
+    g.beginPath(); g.arc(x, y, 4.5, 0, 7); g.fill();      // via/solder pad
+    g.beginPath(); g.arc(x, y, 2, 0, 7);
+    g.fillStyle = '#000'; g.fill(); g.fillStyle = '#fff';  // pad hole
+  }
+  // a few IC "chips" — small rectangles with leg stubs
+  for (let i = 0; i < 4; i++) {
+    const x = 20 + Math.random() * 200, y = 20 + Math.random() * 200;
+    g.fillRect(x, y, 22, 14);
+    for (let p = 0; p < 4; p++) { g.fillRect(x - 4, y + 1 + p * 3.4, 4, 2); g.fillRect(x + 22, y + 1 + p * 3.4, 4, 2); }
+  }
+  const t = new THREE.CanvasTexture(cv);
+  t.wrapS = t.wrapT = THREE.RepeatWrapping;
+  return t;
+}
+
+function radialTexture(inner, outer = 'rgba(0,0,0,0)') {
+  const cv = document.createElement('canvas'); cv.width = cv.height = 128;
+  const g = cv.getContext('2d');
+  const gr = g.createRadialGradient(64, 64, 4, 64, 64, 62);
+  gr.addColorStop(0, inner); gr.addColorStop(1, outer);
+  g.fillStyle = gr; g.fillRect(0, 0, 128, 128);
+  const t = new THREE.CanvasTexture(cv); t.colorSpace = THREE.SRGBColorSpace;
+  return t;
+}
+
+/* Galaxy iris — nebula + stars, now sitting inside a machined diaphragm:
+   fanned blades, fibre striations and a dark limbal ring, so the lens reads
+   as engineered optics rather than a painted disc. Drawn in circle space
+   (centre 128, radius 128); capGeometry() gives the cap matching planar UVs. */
+function galaxyIrisTexture(eyeHex) {
+  const cv = document.createElement('canvas'); cv.width = cv.height = 256;
+  const g = cv.getContext('2d');
+  const c = col(eyeHex), deep = shade(eyeHex, .3), glow = shade(eyeHex, 1.6);
+  const gr = g.createRadialGradient(128, 128, 8, 128, 128, 128);
+  gr.addColorStop(0, `#${glow.getHexString()}`);
+  gr.addColorStop(.4, `#${c.getHexString()}`);
+  gr.addColorStop(.8, `#${deep.getHexString()}`);
+  gr.addColorStop(1, '#0d0618');
+  g.fillStyle = gr; g.fillRect(0, 0, 256, 256);
+
+  // diaphragm blades — alternating facets fanning out of the aperture
+  for (let i = 0; i < 22; i++) {
+    const a0 = i / 22 * TAU;
+    g.fillStyle = i % 2 ? 'rgba(255,255,255,.055)' : 'rgba(6,2,14,.13)';
+    g.beginPath(); g.moveTo(128, 128);
+    g.arc(128, 128, 128, a0, a0 + TAU / 22); g.fill();
+  }
+  // fibre striations
+  for (let i = 0; i < 130; i++) {
+    const a = Math.random() * TAU, r0 = 32 + Math.random() * 12,
+          r1 = 92 + Math.random() * 32;
+    g.strokeStyle = `rgba(255,255,255,${.03 + Math.random() * .07})`;
+    g.lineWidth = .5 + Math.random();
+    g.beginPath();
+    g.moveTo(128 + Math.cos(a) * r0, 128 + Math.sin(a) * r0);
+    g.lineTo(128 + Math.cos(a) * r1, 128 + Math.sin(a) * r1);
+    g.stroke();
+  }
+  // nebula swirls
+  for (let i = 0; i < 26; i++) {
+    const a = Math.random() * TAU, r = 34 + Math.random() * 78;
+    g.fillStyle = `rgba(255,255,255,${.03 + Math.random() * .05})`;
+    g.beginPath();
+    g.ellipse(128 + Math.cos(a) * r, 128 + Math.sin(a) * r,
+              14 + Math.random() * 22, 5 + Math.random() * 8, a, 0, 7);
+    g.fill();
+  }
+  // stars
+  for (let i = 0; i < 80; i++) {
+    const a = Math.random() * TAU, r = 26 + Math.random() * 88;
+    g.fillStyle = `rgba(255,255,255,${.4 + Math.random() * .6})`;
+    const s = .6 + Math.random() * 1.6;
+    g.fillRect(128 + Math.cos(a) * r, 128 + Math.sin(a) * r, s, s);
+  }
+  // aperture shadow: seats the pupil instead of letting it float on top
+  const ap = g.createRadialGradient(128, 128, 16, 128, 128, 52);
+  ap.addColorStop(0, 'rgba(4,1,10,.85)'); ap.addColorStop(1, 'rgba(4,1,10,0)');
+  g.fillStyle = ap; g.beginPath(); g.arc(128, 128, 52, 0, TAU); g.fill();
+  // limbal ring + a hot inner rim of the eye colour
+  g.lineCap = 'butt';
+  g.strokeStyle = 'rgba(7,3,16,.9)'; g.lineWidth = 15;
+  g.beginPath(); g.arc(128, 128, 120, 0, TAU); g.stroke();
+  g.strokeStyle = `rgba(${glow.r * 255 | 0},${glow.g * 255 | 0},${glow.b * 255 | 0},.55)`;
+  g.lineWidth = 3;
+  g.beginPath(); g.arc(128, 128, 110, 0, TAU); g.stroke();
+
+  const t = new THREE.CanvasTexture(cv); t.colorSpace = THREE.SRGBColorSpace;
+  t.anisotropy = 4;
+  return t;
+}
+
+/* Spherical cap facing +Z, re-UV'd planar (the disc textures above are drawn
+   in circle space; a sphere's native cylindrical UVs would smear them into
+   bands). Every part of the eye is a cap of the same centre, so iris/pupil/
+   cornea ride ONE continuous curve instead of stacking as flat tiers. */
+function capGeometry(r, rimR, seg = 48, rings = 18) {
+  const theta = Math.asin(clamp(rimR / r, .001, 1));
+  const geo = new THREE.SphereGeometry(r, seg, rings, 0, TAU, 0, theta);
+  geo.rotateX(Math.PI / 2);                       // pole → +Z
+  const p = geo.attributes.position, uv = geo.attributes.uv;
+  for (let i = 0; i < p.count; i++)
+    uv.setXY(i, .5 + p.getX(i) / (2 * rimR), .5 + p.getY(i) / (2 * rimR));
+  uv.needsUpdate = true;
+  return geo;
+}
+
+/* ============================================================ renderer */
+const canvas = document.getElementById('scene');
+const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, alpha: true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.15;
+
+/* Electron pet (?clear=1): fully transparent — the cat floats right on the
+   desktop. pywebview pet: opaque rounded porthole with a space backdrop. */
+const scene = new THREE.Scene();
+if (!CLEAR) scene.background = new THREE.Color('#0b0e17');
+scene.fog = PET_MODE ? null : new THREE.FogExp2('#0b0e17', 0.028);
+
+const camera = new THREE.PerspectiveCamera(38, 2, .1, 120);
+camera.position.set(0.6, 2.4, 7.1);
+
+const controls = new OrbitControls(camera, canvas);
+controls.target.set(0, 1.25, 0);
+controls.enableDamping = true; controls.dampingFactor = .06;
+controls.minDistance = 2.5; controls.maxDistance = 12;
+controls.maxPolarAngle = Math.PI * .55;
+controls.enablePan = false;
+if (PET_MODE) {
+  camera.position.set(0, 1.75, 7.6);
+  controls.target.set(0, 1.45, 0);
+  // fully disabled (not just zoom/rotate): OrbitControls preventDefault()s
+  // the contextmenu event, which would swallow the Electron shell's
+  // right-click menu. update() below stays harmless with controls disabled.
+  controls.enabled = false;
+}
+if (PARAMS.get('cam') === 'side') camera.position.set(6.0, 2.2, 1.0);
+if (PARAMS.get('cam') === 'back') camera.position.set(1.5, 2.6, -6.0);
+if (PARAMS.get('cam') === 'face') {          // QA: optical-sensor close-up
+  camera.position.set(0, 2.06, 3.2);
+  controls.target.set(0, 2.02, .9);
+}
+if (PARAMS.get('cam') === 'face3q') {        // QA: sensors from 3/4, where a
+  camera.position.set(2.0, 2.25, 2.5);       //     flat disc stack shows up
+  controls.target.set(0, 2.0, .8);
+}
+if (PARAMS.get('cam') === 'leg') {           // QA: cyber-limb close-up
+  camera.position.set(2.4, 1.1, 2.6);
+  controls.target.set(.45, .55, .35);
+}
+
+/* ============================================================ lights */
+scene.add(new THREE.AmbientLight('#3c3a5c', 1.4));
+const key = new THREE.DirectionalLight('#fff4e0', 2.6);
+key.position.set(4, 7, 5);
+key.castShadow = true;
+key.shadow.mapSize.set(1024, 1024);
+key.shadow.camera.left = key.shadow.camera.bottom = -4;
+key.shadow.camera.right = key.shadow.camera.top = 4;
+key.shadow.bias = -0.002;
+scene.add(key);
+const rim = new THREE.DirectionalLight('#bd93f9', 1.6);
+rim.position.set(-5, 4, -4); scene.add(rim);
+const fill = new THREE.DirectionalLight('#8be9fd', .55);
+fill.position.set(-3, 2, 5); scene.add(fill);
+const face = new THREE.DirectionalLight('#efe6ff', .8);   // soft frontal fill
+face.position.set(0, 2.5, 8); scene.add(face);
+
+/* ============================================================ environment */
+const envGroup = new THREE.Group(); scene.add(envGroup);
+if (!CLEAR) {
+  // starfield (the pet porthole gets stars too; transparent mode gets none)
+  const starGeo = new THREE.BufferGeometry();
+  const starPos = [], starCol = [];
+  for (let i = 0; i < (PET_MODE ? 350 : 900); i++) {
+    const v = new THREE.Vector3().randomDirection().multiplyScalar(45 + Math.random() * 25);
+    if (!PET_MODE && v.y < 2) v.y = 2 + Math.random() * 30;
+    starPos.push(v.x, v.y, v.z);
+    const c = col(['#ffffff', '#8be9fd', '#bd93f9', '#ffb3d9'][Math.random() * 4 | 0]);
+    starCol.push(c.r, c.g, c.b);
+  }
+  starGeo.setAttribute('position', new THREE.Float32BufferAttribute(starPos, 3));
+  starGeo.setAttribute('color', new THREE.Float32BufferAttribute(starCol, 3));
+  envGroup.add(new THREE.Points(starGeo, new THREE.PointsMaterial(
+    { size: .22, vertexColors: true, transparent: true, opacity: .9, fog: false })));
+}
+if (!PET_MODE) {
+  // rocky alien ground
+  const gGeo = new THREE.PlaneGeometry(46, 46, 72, 72);
+  const pos = gGeo.attributes.position;
+  for (let i = 0; i < pos.count; i++) {
+    const x = pos.getX(i), y = pos.getY(i);
+    const d = Math.hypot(x, y);
+    if (d > 2.2) pos.setZ(i, (Math.sin(x * 1.7) * Math.cos(y * 2.1) * .12 +
+                              Math.random() * .1) * clamp((d - 2.2) / 3, 0, 1.8));
+  }
+  gGeo.computeVertexNormals();
+  const ground = new THREE.Mesh(gGeo, new THREE.MeshStandardMaterial(
+    { color: '#23222e', roughness: .96, metalness: .05 }));
+  ground.rotation.x = -Math.PI / 2;
+  ground.receiveShadow = true;
+  envGroup.add(ground);
+
+  // scattered rocks
+  const rockMat = new THREE.MeshStandardMaterial({ color: '#2e2d3a', roughness: .92, flatShading: true });
+  for (let i = 0; i < 16; i++) {
+    const geo = new THREE.IcosahedronGeometry(.4 + Math.random() * 1.4, 1);
+    const p = geo.attributes.position;
+    for (let j = 0; j < p.count; j++)
+      p.setXYZ(j, p.getX(j) * (1 + Math.random() * .3),
+                  p.getY(j) * (1 + Math.random() * .3),
+                  p.getZ(j) * (1 + Math.random() * .3));
+    geo.computeVertexNormals();
+    const rock = new THREE.Mesh(geo, rockMat);
+    const a = (i / 16) * Math.PI * 2 + Math.random();
+    const r = 4.5 + Math.random() * 9;
+    rock.position.set(Math.cos(a) * r, .15, Math.sin(a) * r);
+    rock.rotation.set(Math.random() * 3, Math.random() * 3, Math.random() * 3);
+    rock.castShadow = rock.receiveShadow = true;
+    envGroup.add(rock);
+  }
+
+  // faint nebula billboards
+  for (const [c, x, y, z, s] of [['#bd93f9', -14, 12, -26, 30], ['#8be9fd', 16, 9, -30, 24],
+                                 ['#ff79c6', 2, 18, -34, 26]]) {
+    const m = new THREE.Sprite(new THREE.SpriteMaterial({
+      map: radialTexture('rgba(255,255,255,.9)'), color: c, transparent: true,
+      opacity: .1, blending: THREE.AdditiveBlending, fog: false, depthWrite: false }));
+    m.position.set(x, y, z); m.scale.set(s, s, 1);
+    envGroup.add(m);
+  }
+}
+
+/* twinkling sparkles near the cat (both modes — the old pet had them) */
+const sparkles = [];
+{
+  const tex = radialTexture('rgba(255,255,255,1)');
+  for (const [c, x, y, z] of [['#8be9fd', -1.6, 2.6, .4], ['#ff79c6', 1.7, 3.0, -.2],
+                              ['#bd93f9', 1.5, 1.0, .9], ['#8be9fd', -1.4, 1.2, -.6]]) {
+    const s = new THREE.Sprite(new THREE.SpriteMaterial({
+      map: tex, color: c, transparent: true, blending: THREE.AdditiveBlending,
+      depthWrite: false, fog: false }));
+    s.position.set(x, y, z);
+    s.userData.phase = Math.random() * 6.28;
+    sparkles.push(s); scene.add(s);
+  }
+}
+
+/* ============================================================ THE CAT */
+const furNoise = furNoiseTexture();
+const cat = new THREE.Group(); scene.add(cat);
+
+/* materials rebuilt on look changes */
+let furMat, furMats = [], shellMeshes = [];
+const pcbMats = [];    // glowing circuit-trace sleeves on the cyber limb
+const clawMeshes = []; // cyber claws (the "neon claws" accessory recolors them)
+const ledMats = [];    // pulsing teal LEDs (chest data-paths + the hind foot) —
+                       // declared here so parts built before the chest LEDs
+                       // (e.g. the foot assembly) can push into it too
+/* env map so chrome actually reflects something */
+const pmrem = new THREE.PMREMGenerator(renderer);
+const envTex = pmrem.fromScene(new RoomEnvironment(), .06).texture;
+
+const metal   = new THREE.MeshStandardMaterial({ color: '#aab2bd', metalness: .9, roughness: .3,
+                                                 envMap: envTex, envMapIntensity: .9 });
+const metalDk = new THREE.MeshStandardMaterial({ color: '#454a55', metalness: .85, roughness: .45,
+                                                 envMap: envTex, envMapIntensity: .7 });
+const bronze  = new THREE.MeshStandardMaterial({ color: '#8a919e', metalness: .9, roughness: .35,
+                                                 envMap: envTex, envMapIntensity: .9 });
+const rubber  = new THREE.MeshStandardMaterial({ color: '#1c1e26', metalness: .2,  roughness: .8 });
+const teal    = new THREE.MeshStandardMaterial({ color: '#0a2a2a', emissive: '#2affd5', emissiveIntensity: 2 });
+const pinkMat = new THREE.MeshStandardMaterial({ color: '#f3a0c8', roughness: .8 });
+const darkEye = new THREE.MeshStandardMaterial({ color: '#191426', roughness: .35 });
+
+function makeFurMaterial() {
+  const tex = stripeTexture(LOOK.fur);
+  furMat = new THREE.MeshStandardMaterial({ map: tex, roughness: .94, metalness: 0 });
+  return furMat;
+}
+makeFurMaterial();
+
+/* Shell-based fur: many concentric copies of the mesh, each grown a little
+   along its surface normal and alpha-cut by the follicle map. Inner shells
+   keep almost every follicle (dense undercoat); outer shells raise alphaTest
+   so only the brightest cores survive, tapering each hair to a fine tip. */
+function addFurShells(mesh, layers = 16, thickness = .2) {
+  layers = Math.max(layers, 10);           // enough strata to read as real fur
+  for (let i = 1; i <= layers; i++) {
+    const f = i / layers;                  // 0 → base, 1 → hair tips
+    const m = furMat.clone();
+    m.map = furMat.map;
+    m.alphaMap = furNoise;
+    // gentler ramp than before (.6): outer tips keep more strands → fuzzier
+    // silhouette without turning into a solid blob
+    m.alphaTest = 0.02 + f * 0.5;
+    m.transparent = false;                 // opaque cutout hairs, depth-sorted
+    m.depthWrite = true;
+    m.roughness = .96;
+    m.color = shade(LOOK.fur, 1 + f * .12); // subtly lighter, backlit-looking tips
+    const shell = new THREE.Mesh(mesh.geometry, m);
+    shell.scale.setScalar(1 + f * thickness);
+    shell.castShadow = i < layers * .5;    // only the inner coat needs to shadow
+    shell.userData.furF = f;               // remembered so applyLook recolors right
+    mesh.add(shell);
+    shellMeshes.push(shell); furMats.push(m);
+  }
+}
+
+function furMesh(geo, opts = {}) {
+  const mesh = new THREE.Mesh(geo, furMat);
+  mesh.castShadow = true;
+  furMats.push(furMat);
+  if (opts.fluff !== false) addFurShells(mesh, opts.layers ?? 16, opts.thickness ?? .24);
+  return mesh;
+}
+
+/* ---------------- torso ---------------- */
+const body = furMesh(new THREE.SphereGeometry(.72, 48, 32), { layers: 18, thickness: .22 });
+body.scale.set(.92, 1.18, .95);
+body.position.set(0, .95, -.1);
+cat.add(body);
+
+// chest pile kept shorter than the body's so the cyber limb + LED paths
+// stay readable instead of drowning in floof
+// shorter chest pile (was thickness .16) so it doesn't overhang the cyber leg
+const chest = furMesh(new THREE.SphereGeometry(.5, 40, 28), { layers: 15, thickness: .11 });
+chest.scale.set(.78, .96, .6);
+chest.position.set(0, .98, .22);
+cat.add(chest);
+
+for (const sx of [-1, 1]) {
+  const haunch = furMesh(new THREE.SphereGeometry(.46, 40, 28), { layers: 16, thickness: .2 });
+  haunch.scale.set(.9, .88, 1.12);
+  haunch.position.set(sx * .42, .5, -.3);
+  cat.add(haunch);
+  // hind paw peeking forward
+  // wide kitten paws (was 1×… — they read as too dainty)
+  const paw = furMesh(new THREE.SphereGeometry(.15, 24, 16), { layers: 10, thickness: .13 });
+  paw.scale.set(1.35, .6, 1.5);
+  paw.position.set(sx * .48, .1, .32);
+  cat.add(paw);
+}
+
+/* ---------------- head ---------------- */
+const headPivot = new THREE.Group();
+headPivot.position.set(0, 1.56, .16);
+cat.add(headPivot);
+const head = new THREE.Group();
+head.position.set(0, .44, .14);
+head.scale.setScalar(1.12);              // kitten = big head
+headPivot.add(head);
+
+// short face fur so it doesn't swallow the eyes/nose
+const skull = furMesh(new THREE.SphereGeometry(.72, 48, 32), { layers: 12, thickness: .07 });
+skull.scale.set(1.06, .96, .94);
+head.add(skull);
+
+for (const sx of [-1, 1]) {
+  const cheek = furMesh(new THREE.SphereGeometry(.26, 28, 20), { layers: 14, thickness: .16 });
+  cheek.position.set(sx * .4, -.22, .34);
+  head.add(cheek);
+}
+
+/* muzzle + nose + mouth */
+const muzzle = furMesh(new THREE.SphereGeometry(.26, 28, 20), { layers: 10, thickness: .06 });
+muzzle.scale.set(1.15, .78, .72);
+muzzle.position.set(0, -.24, .58);
+head.add(muzzle);
+
+const nose = new THREE.Mesh(new THREE.SphereGeometry(.055, 16, 12), pinkMat);
+nose.scale.set(1.35, .8, .8);
+nose.position.set(0, -.13, .77);
+head.add(nose);
+
+const mouthGrp = new THREE.Group();
+mouthGrp.position.set(0, -.27, .76);
+head.add(mouthGrp);
+for (const sx of [-1, 1]) {
+  const arc = new THREE.Mesh(new THREE.TorusGeometry(.052, .011, 8, 20, Math.PI), darkEye);
+  arc.position.x = sx * .052;
+  arc.rotation.z = Math.PI;             // opens upward → little "w" smile
+  mouthGrp.add(arc);
+}
+// open-mouth mesh, shown (in place of the smile) while speaking; its height
+// is driven by the live audio envelope. A pink inner reads as mouth/tongue.
+const mouthOpen = new THREE.Group();
+mouthOpen.position.set(0, -.28, .8);
+const mouthDark = new THREE.Mesh(new THREE.SphereGeometry(.08, 20, 14),
+  new THREE.MeshStandardMaterial({ color: '#3a1526', roughness: .7 }));
+mouthDark.scale.set(1.15, 1, .55);
+mouthOpen.add(mouthDark);
+const mouthTongue = new THREE.Mesh(new THREE.SphereGeometry(.05, 16, 12),
+  new THREE.MeshStandardMaterial({ color: '#ff7eb0', roughness: .8 }));
+mouthTongue.scale.set(1, .7, .4);
+mouthTongue.position.set(0, -.03, .03);
+mouthOpen.add(mouthTongue);
+mouthOpen.visible = false;
+head.add(mouthOpen);
+
+/* ears (sized by LOOK.ear / ear_width) */
+const ears = [];
+for (const sx of [-1, 1]) {
+  const earGrp = new THREE.Group();
+  earGrp.position.set(sx * .43, .5, .02);
+  earGrp.rotation.z = sx * -.38;
+  // wide-based cone reads more feline than the old narrow spike
+  const outer = furMesh(new THREE.ConeGeometry(.34, .55, 24), { layers: 10, thickness: .08 });
+  outer.scale.z = .5;
+  outer.position.y = .2;
+  earGrp.add(outer);
+  const inner = new THREE.Mesh(new THREE.ConeGeometry(.16, .3, 20), pinkMat);
+  inner.scale.z = .3;
+  inner.position.set(0, .15, .1);
+  earGrp.add(inner);
+  earGrp.userData.baseRotZ = sx * -.38;
+  ears.push(earGrp); head.add(earGrp);
+}
+
+/* Pusheen-style head stripes: three short bars on the upper-forehead slope.
+   Two tricks keep them from vanishing into the coat: they sit well PROUD of
+   the fur surface (radius ~.82 vs the ~.77 fur top), and they carry a faint
+   purple self-glow (emissive) so they read even in the scene's dim shadow —
+   the old dark, buried version was invisible. Recolored in applyLook(). */
+const pusheenStripes = [];
+const stripeColor = () => shade(LOOK.fur, .62);        // deeper purple than fur
+const stripeGlow = () => shade(LOOK.fur, .85);         // subtle purple self-lit
+for (const [dx, y, z, tilt] of [[-.2, .58, .5, .26], [0, .64, .52, 0],
+                                 [.2, .58, .5, -.26]]) {
+  const s = new THREE.Mesh(new THREE.CapsuleGeometry(.05, .34, 6, 12),
+    new THREE.MeshStandardMaterial({ color: stripeColor(), roughness: .9,
+      emissive: stripeGlow(), emissiveIntensity: .45 }));
+  s.position.set(dx, y, z);
+  s.rotation.x = Math.PI / 2 - .48;  // lie along the forehead's slope
+  s.rotation.y = tilt;               // side stripes fan to follow the skull
+  s.scale.z = .5;                    // flattened bar, not a round sausage
+  s.renderOrder = 2;                 // draw after the fur shells
+  head.add(s);
+  pusheenStripes.push(s);
+}
+
+/* eyes — FELINE-E7 optical sensors.
+   The old build stacked flat discs (iris, pupil, two highlights) in front of
+   a squashed sphere; off-axis the tiers separated and the eye read as a
+   cylinder stuck on the face. Everything now rides ONE ellipsoidal lens —
+   iris, pupil and cornea are spherical caps sharing the sensor's centre — so
+   light sweeps across a continuous curve. A static housing frames it: a
+   shutter body, an emissive trim ring, a machined bezel and a hooded shield
+   over the top-outer quadrant, which is what gives the almond silhouette.
+   The housing does NOT blink or gimbal — the lens moves inside it, the way
+   the schematic's sclera assembly holds the gated lens stack.
+   Contract kept for the rest of the file: eyes[] blink via scale.y and track
+   via rotation; the pupil aperture is driven by setPupilAperture().
+   Old version preserved in web/eyes-legacy-cylindrical.js.               */
+const eyes = [], pupils = [], irisMats = [], eyeTrim = [], lids = [];
+const EYE_R = .225;
+/* lid angles, as the rotation that puts each lid's rim at a given angle above
+   (upper) or below (lower) the forward axis: open clears the iris at ±50°,
+   shut has them meet just under the centre line. */
+const LID_U_OPEN = -1.25, LID_U_SHUT = .35;
+const LID_L_OPEN = 1.05, LID_L_SHUT = .35;
+const LENS_SQUASH = [1.1, .95, .6];       // ~78 × 65 × 55 mm, per the schematic
+const PUPIL_R = .074, PUPIL_SPH = EYE_R * 1.006;
+let irisTex = galaxyIrisTexture(LOOK.eye);
+const specTex = radialTexture('rgba(255,255,255,.95)');
+
+const sensorMat = new THREE.MeshStandardMaterial({ color: '#120e1e', roughness: .45,
+  metalness: .4, envMap: envTex, envMapIntensity: .6 });
+const bezelMat  = new THREE.MeshStandardMaterial({ color: '#5c6472', metalness: .96,
+  roughness: .27, envMap: envTex, envMapIntensity: .95 });
+/* Lid shading runs along the shell's theta (v): near the rim — the lid margin,
+   the only part on show while the eye is open — it's almost black, which is
+   what gives the sleek dark hood; back toward the pole it lifts to a coat-
+   derived purple, so a closed eye reads as a lid rather than a black ball. */
+function lidTexture() {
+  const cv = document.createElement('canvas'); cv.width = 4; cv.height = 128;
+  const g = cv.getContext('2d');
+  const gr = g.createLinearGradient(0, 0, 0, 128);        // canvas top = v 1 = pole
+  gr.addColorStop(0, `#${shade(LOOK.fur, .78).getHexString()}`);
+  gr.addColorStop(.5, `#${shade(LOOK.fur, .44).getHexString()}`);
+  gr.addColorStop(.86, `#${shade(LOOK.fur, .2).getHexString()}`);
+  gr.addColorStop(1, '#171126');                          // margin
+  g.fillStyle = gr; g.fillRect(0, 0, 4, 128);
+  const t = new THREE.CanvasTexture(cv); t.colorSpace = THREE.SRGBColorSpace;
+  return t;
+}
+const lidTexU = lidTexture();
+const lidTexL = lidTexture();
+lidTexL.repeat.y = -1; lidTexL.offset.y = 1;   // lower shell runs pole→rim the other way
+const lidMatU = new THREE.MeshStandardMaterial({ map: lidTexU, metalness: .55,
+  roughness: .34, envMap: envTex, envMapIntensity: .85, side: THREE.DoubleSide });
+const lidMatL = new THREE.MeshStandardMaterial({ map: lidTexL, metalness: .55,
+  roughness: .34, envMap: envTex, envMapIntensity: .85, side: THREE.DoubleSide });
+/* the sleek part: a polished cornea over the whole lens. Thin + clearcoated
+   rather than transmissive — a real transmission pass would cost more than
+   the whole cat. */
+const corneaMat = new THREE.MeshPhysicalMaterial({ color: '#ffffff', metalness: 0,
+  roughness: .04, transparent: true, opacity: .17, clearcoat: 1,
+  clearcoatRoughness: .02, envMap: envTex, envMapIntensity: 1.7, depthWrite: false });
+
+function specMesh(r, dir, opacity) {         // soft specular bloom on the dome
+  const m = new THREE.Mesh(new THREE.CircleGeometry(r, 20),
+    new THREE.MeshBasicMaterial({ map: specTex, transparent: true, opacity,
+      depthWrite: false, blending: THREE.AdditiveBlending }));
+  m.position.copy(dir.normalize().multiplyScalar(EYE_R * 1.045));
+  m.renderOrder = 4;
+  return m;
+}
+
+for (const sx of [-1, 1]) {
+  /* ---- housing: static, so a blink closes the lens *inside* a fixed rim ---- */
+  const socket = new THREE.Group();
+  socket.position.set(sx * .285, .03, .60);
+  socket.rotation.y = sx * -.09;                 // sensors toe outward a touch
+  head.add(socket);
+  const frame = new THREE.Group();               // shared squash w/ the lens
+  frame.scale.set(...LENS_SQUASH);
+  socket.add(frame);
+
+  const trim = new THREE.Mesh(new THREE.TorusGeometry(EYE_R * .947, .0085, 8, 60),
+    new THREE.MeshStandardMaterial({ color: '#0b0714',
+      emissive: shade(LOOK.eye, 1.15), emissiveIntensity: 1.05, roughness: .4 }));
+  trim.position.z = .095;                        // rests just off the dome
+  frame.add(trim); eyeTrim.push(trim);
+
+  const bezel = new THREE.Mesh(new THREE.TorusGeometry(EYE_R * 1.018, .0115, 10, 60), bezelMat);
+  bezel.position.z = .022;                       // hugs the lens rim
+  frame.add(bezel);
+
+  /* eyelids — hemispherical shells that pivot about the sensor's centre.
+     A sphere is invariant under rotation about its own centre, so a lid rides
+     exactly on the lens surface however far it swings; the rim sweeping across
+     is the whole animation. They live in the STATIC housing, so the lid always
+     comes down from the top of the head no matter where the lens is pointed.
+     (The old blink squashed the lens itself, inside the gimballed frame, so a
+     hard look left/right/up made the lid seem to close from odd directions.) */
+  const lidTilt = new THREE.Group();
+  lidTilt.rotation.z = sx * -.2;                 // feline canthal tilt
+  frame.add(lidTilt);
+  const upper = new THREE.Mesh(                  // shell capping +Y
+    new THREE.SphereGeometry(EYE_R * 1.09, 48, 14, 0, TAU, 0, Math.PI / 2), lidMatU);
+  upper.rotation.x = LID_U_OPEN;
+  const lower = new THREE.Mesh(                  // shell capping −Y
+    new THREE.SphereGeometry(EYE_R * 1.09, 48, 14, 0, TAU, Math.PI / 2, Math.PI / 2), lidMatL);
+  lower.rotation.x = LID_L_OPEN;
+  lidTilt.add(upper, lower);
+  lids.push({ upper, lower });
+
+  /* ---- lens: gimbals to track, never deforms ---- */
+  const eye = new THREE.Group();
+  eye.position.copy(socket.position);
+  eye.rotation.y = eye.userData.baseYaw = socket.rotation.y;
+  const lens = new THREE.Group();
+  lens.scale.set(...LENS_SQUASH);
+  eye.add(lens);
+
+  const ball = new THREE.Mesh(new THREE.SphereGeometry(EYE_R * .985, 32, 24), sensorMat);
+  lens.add(ball);
+
+  const irisMat = new THREE.MeshStandardMaterial({ map: irisTex, emissiveMap: irisTex,
+    emissive: shade(LOOK.eye, .5), emissiveIntensity: .8, roughness: .18,
+    metalness: .25, envMap: envTex, envMapIntensity: .5 });
+  const iris = new THREE.Mesh(capGeometry(EYE_R * .998, EYE_R * .765), irisMat);
+  lens.add(iris); irisMats.push(irisMat);
+
+  const pupil = new THREE.Mesh(capGeometry(PUPIL_SPH, PUPIL_R, 32, 10),
+    new THREE.MeshBasicMaterial({ color: '#08040f' }));
+  lens.add(pupil); pupils.push(pupil);
+
+  const cornea = new THREE.Mesh(capGeometry(EYE_R * 1.024, EYE_R * .968, 48, 16), corneaMat);
+  cornea.renderOrder = 3;
+  lens.add(cornea);
+
+  lens.add(specMesh(.052, new THREE.Vector3(-.34, .40, .85), .85));
+  lens.add(specMesh(.021, new THREE.Vector3(.33, -.32, .89), .7));
+
+  eyes.push(eye); head.add(eye);
+}
+
+/* pupil aperture: a cap can't just be scaled (it would lift off the dome),
+   so the aperture angle is rebuilt — cheap at this segment count, and it
+   keeps the pupil welded to the iris curve at every size. */
+function setPupilAperture(s) {
+  const rimR = clamp(PUPIL_R * s, .028, PUPIL_SPH * .8);
+  pupils.forEach(p => { p.geometry.dispose(); p.geometry = capGeometry(PUPIL_SPH, rimR, 32, 10); });
+}
+
+/* blush */
+const blushTex = radialTexture('rgba(255,120,185,.95)');
+for (const sx of [-1, 1]) {
+  const b = new THREE.Mesh(new THREE.CircleGeometry(.15, 24),
+    new THREE.MeshBasicMaterial({ map: blushTex, transparent: true,
+      opacity: .75, depthWrite: false }));
+  b.scale.set(1, .65, 1);
+  b.position.set(sx * .45, -.17, .62);
+  b.rotation.y = sx * .55; b.rotation.x = -.1;
+  head.add(b);
+}
+
+/* whiskers — anchored at the cheeks, growing OUTWARD only.
+   Each one is tracked so the animation loop can add a subtle spring-lagged
+   flex when the head moves (real whiskers aren't rigid rods). */
+const whiskers = [];
+const whiskerMat = new THREE.MeshBasicMaterial({ color: '#f0eaff', transparent: true, opacity: .8 });
+for (const sx of [-1, 1]) {
+  for (const [dy, tilt] of [[.03, .18], [-.02, 0], [-.07, -.18]]) {
+    const geo = new THREE.CylinderGeometry(.004, .007, .72, 6);
+    geo.translate(0, .36, 0);            // base at origin, extends along +y
+    const w = new THREE.Mesh(geo, whiskerMat);
+    w.position.set(sx * .5, -.19 + dy, .5);
+    w.rotation.z = -sx * (Math.PI / 2 - tilt);   // +y → outward ±x, tilt fans up/down
+    w.rotation.y = sx * -.25;                    // slight sweep toward the viewer
+    w.userData.baseZ = w.rotation.z;
+    w.userData.side = sx;                        // so a "bounce" lifts both sides
+    w.userData.phase = Math.random() * 6.28;     // idle sway desyncs per whisker
+    whiskers.push(w);
+    head.add(w);
+  }
+}
+
+/* ---------------- right front leg (organic) ---------------- */
+const legR = new THREE.Group();
+legR.position.set(-.35, 1.0, .38);
+cat.add(legR);
+const legRMesh = furMesh(new THREE.CylinderGeometry(.125, .15, .92, 20), { layers: 14, thickness: .16 });
+legRMesh.position.set(0, -.44, .05);
+legRMesh.rotation.x = .06;
+legR.add(legRMesh);
+const pawR = furMesh(new THREE.SphereGeometry(.15, 24, 16), { layers: 10, thickness: .13 });
+pawR.scale.set(1.4, .6, 1.4);          // wide front paw
+pawR.position.set(0, -.9, .18);
+legR.add(pawR);
+
+/* ---------------- LEFT FRONT leg: FOOT ASSEMBLY (schematic CB-FT-001) --------
+   A.J.'s "CATBOT FOOT ASSEMBLY" — this replaces the old cybernetic arm on the
+   left front leg. Top → bottom: a solid Y-joint interface into the shoulder,
+   the shin (Al-6061 tibia) flanked by two DUAL-ACTION HYDRAULIC ANKLE ACTUATORS,
+   a sagittal-plane ANKLE ROTATION PIVOT, the solid PATELLAR PAW-MOUNT PLATFORM,
+   three INDEPENDENT METATARSAL-PHALANGEAL digits, and POLYMER-ENCASED CLAW-DIGIT
+   tips over a pink paw pad. `legC` stays the leg's root group so the lightsaber
+   and smash features that hang off it keep working. Everything the drawing marks
+   as moving is articulated in updateFoot():
+     • ankle flexes through its "angle of motion" (sagittal plane)
+     • both hydraulic pistons track the ankle as a true 2-point linkage — the
+       rods physically slide as the foot swings
+     • each digit curls independently at its MP joint
+     • teal service LEDs, the ankle ring and the shin PCB traces pulse           */
+const foot = { pistons: [], digits: [], anklePivot: null, pivot: null };
+const legC = new THREE.Group();                 // leg root / pivot at the shoulder
+// sits proud of the chest floof (out + forward) so the mechanical leg reads
+// clearly instead of being swallowed by fur — like the limb parting the coat
+legC.position.set(.54, 1.07, .48);
+legC.rotation.z = -.1;                           // slight outward lean
+cat.add(legC);
+{
+  const carbon = new THREE.MeshStandardMaterial({
+    color: '#10131b', metalness: .55, roughness: .5, envMap: envTex, envMapIntensity: .5 });
+  const polymer = new THREE.MeshPhysicalMaterial({
+    color: '#c7ecff', metalness: 0, roughness: .1, transmission: .65, ior: 1.4,
+    thickness: .3, transparent: true, opacity: .5, clearcoat: 1,
+    clearcoatRoughness: .08, envMap: envTex, envMapIntensity: 1 });
+
+  const seg = (a, b, r1, r2, mat, rseg = 20) => {
+    const m = new THREE.Mesh(new THREE.CylinderGeometry(r1, r2, a.distanceTo(b), rseg), mat);
+    m.position.copy(a).lerp(b, .5);
+    m.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0),
+      new THREE.Vector3().subVectors(b, a).normalize());
+    m.castShadow = true; legC.add(m); return m;
+  };
+  const boltRing = (parent, cx, cy, cz, R, n, r = .012, h = .02) => {
+    for (let i = 0; i < n; i++) {
+      const a = i / n * Math.PI * 2;
+      const b = new THREE.Mesh(new THREE.CylinderGeometry(r, r, h, 6), metalDk);
+      b.position.set(cx + Math.cos(a) * R, cy + Math.sin(a) * R, cz);
+      b.rotation.x = Math.PI / 2; parent.add(b);
+    }
+  };
+
+  const P = new THREE.Vector3(0, -.86, .05);      // ankle pivot (sagittal plane)
+
+  /* --- shoulder + SOLID Y-JOINT INTERFACE (tucks into the chest fur) --- */
+  const shoulder = new THREE.Mesh(new THREE.SphereGeometry(.17, 24, 16), bronze);
+  shoulder.scale.set(1, .92, 1); shoulder.position.set(-.03, .03, -.05);
+  shoulder.castShadow = true; legC.add(shoulder);
+  const yoke = new THREE.Group(); legC.add(yoke);
+  const yokeBase = new THREE.Mesh(new THREE.BoxGeometry(.24, .12, .2), metal);
+  yokeBase.position.set(0, -.02, .02); yokeBase.castShadow = true; yoke.add(yokeBase);
+  const yokeCap = new THREE.Mesh(new THREE.BoxGeometry(.28, .05, .24), metalDk);
+  yokeCap.position.set(0, .05, .02); yoke.add(yokeCap);
+  for (const sx of [-1, 1]) {
+    const eye = new THREE.Mesh(new THREE.TorusGeometry(.03, .012, 10, 18), bronze);
+    eye.position.set(sx * .08, .08, .02); eye.rotation.y = Math.PI / 2; yoke.add(eye);
+  }
+  boltRing(yoke, 0, -.02, .12, .085, 6);
+  const collar = new THREE.Mesh(new THREE.CylinderGeometry(.09, .08, .1, 20), carbon);
+  collar.position.set(0, -.12, .03); yoke.add(collar);
+
+  /* --- SHIN (Al-6061 tibia) + glowing PCB sleeve --- */
+  const shinTop = new THREE.Vector3(0, -.16, .02);
+  seg(shinTop, P.clone().add(new THREE.Vector3(0, .04, 0)), .07, .052, metal);
+  {
+    const pcbTex = pcbTexture();
+    const m = new THREE.MeshStandardMaterial({
+      color: '#03110e', emissive: '#2affd5', emissiveIntensity: 2,
+      emissiveMap: pcbTex, alphaMap: pcbTex, transparent: true,
+      depthWrite: false, roughness: .4, metalness: .2 });
+    pcbMats.push(m);
+    const a = shinTop, b = P.clone().add(new THREE.Vector3(0, .08, 0));
+    const s = new THREE.Mesh(
+      new THREE.CylinderGeometry(.074, .056, a.distanceTo(b) * .84, 24, 1, true), m);
+    s.position.copy(a).lerp(b, .5);
+    s.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0),
+      new THREE.Vector3().subVectors(b, a).normalize());
+    s.renderOrder = 3; legC.add(s);
+  }
+  for (const f of [.35, .6]) {                    // segment rings on the shin
+    const ring = new THREE.Mesh(new THREE.TorusGeometry(.072, .012, 10, 24), metalDk);
+    ring.position.copy(shinTop).lerp(P, f); ring.rotation.x = Math.PI / 2; legC.add(ring);
+  }
+
+  /* --- carbon back-plate + SERVICE PORTS / wire routing (back) --- */
+  const backPlate = new THREE.Mesh(new THREE.BoxGeometry(.13, .5, .03), carbon);
+  backPlate.position.set(0, -.5, -.06); legC.add(backPlate);
+  for (const py of [-.3, -.45, -.6, -.75]) {
+    const port = new THREE.Mesh(new THREE.CylinderGeometry(.017, .017, .022, 8), bronze);
+    port.position.set(.035, py, -.08); port.rotation.x = Math.PI / 2; legC.add(port);
+    const glow = new THREE.Mesh(new THREE.CylinderGeometry(.012, .012, .024, 6), teal.clone());
+    glow.position.set(-.035, py, -.08); glow.rotation.x = Math.PI / 2;
+    ledMats.push(glow.material); legC.add(glow);
+  }
+  const cablePts = [new THREE.Vector3(-.05, -.12, -.07), new THREE.Vector3(-.07, -.4, -.06),
+                    new THREE.Vector3(-.04, -.7, -.02), new THREE.Vector3(.02, -.9, .06)];
+  legC.add(new THREE.Mesh(new THREE.TubeGeometry(
+    new THREE.CatmullRomCurve3(cablePts), 28, .017, 8), rubber));
+
+  /* --- ANKLE ROTATION PIVOT housing + glowing hub --- */
+  const ankleDisc = new THREE.Mesh(new THREE.CylinderGeometry(.09, .09, .14, 26), metalDk);
+  ankleDisc.position.copy(P); ankleDisc.rotation.z = Math.PI / 2;
+  ankleDisc.castShadow = true; legC.add(ankleDisc);
+  const ankleRing = new THREE.Mesh(new THREE.TorusGeometry(.094, .017, 12, 28), teal.clone());
+  ankleRing.position.copy(P); ankleRing.rotation.y = Math.PI / 2;
+  ledMats.push(ankleRing.material); legC.add(ankleRing);
+  const ankleHub = new THREE.Mesh(new THREE.CylinderGeometry(.032, .032, .17, 12), bronze);
+  ankleHub.position.copy(P); ankleHub.rotation.z = Math.PI / 2; legC.add(ankleHub);
+
+  const anklePivot = new THREE.Group();
+  anklePivot.position.copy(P);
+  legC.add(anklePivot);
+  foot.anklePivot = anklePivot; foot.pivot = P.clone();
+
+  /* --- SOLID PATELLAR PAW-MOUNT PLATFORM + instep fairing --- */
+  const platform = new THREE.Mesh(new THREE.BoxGeometry(.3, .09, .24), metal);
+  platform.position.set(0, -.05, .1); platform.castShadow = true; anklePivot.add(platform);
+  const platform2 = new THREE.Mesh(new THREE.BoxGeometry(.32, .045, .13), carbon);
+  platform2.position.set(0, -.02, 0); anklePivot.add(platform2);
+  boltRing(anklePivot, 0, -.05, .22, .11, 4, .014, .02);
+  const instep = new THREE.Mesh(new THREE.BoxGeometry(.26, .08, .2), metalDk);
+  instep.position.set(0, .02, .12); instep.rotation.x = -.15; anklePivot.add(instep);
+  const instepLed = new THREE.Mesh(new THREE.BoxGeometry(.16, .012, .016), teal.clone());
+  instepLed.position.set(0, .065, .12); instepLed.rotation.x = -.15;
+  ledMats.push(instepLed.material); anklePivot.add(instepLed);
+
+  /* --- PAW PAD (pink beans, underside) --- */
+  const palmPad = new THREE.Mesh(new THREE.SphereGeometry(.1, 20, 14), pinkMat);
+  palmPad.scale.set(1.3, .5, 1.1); palmPad.position.set(0, -.1, .11); anklePivot.add(palmPad);
+  for (const dx of [-.09, 0, .09]) {
+    const bean = new THREE.Mesh(new THREE.SphereGeometry(.038, 16, 12), pinkMat);
+    bean.scale.set(1, .55, 1.2); bean.position.set(dx, -.1, .28); anklePivot.add(bean);
+  }
+
+  /* --- THREE MECHANICAL DIGITS: independent MP joints + polymer-encased claws --- */
+  [-.1, 0, .1].forEach((dx, i) => {
+    const mp = new THREE.Group();
+    mp.position.set(dx, -.05, .2);
+    anklePivot.add(mp);
+    const knuck = new THREE.Mesh(new THREE.SphereGeometry(.04, 16, 12), bronze); mp.add(knuck);
+    const axle = new THREE.Mesh(new THREE.CylinderGeometry(.011, .011, .11, 10), bronze);
+    axle.rotation.z = Math.PI / 2; mp.add(axle);   // MP joint axis
+    const prox = new THREE.Mesh(new THREE.BoxGeometry(.075, .065, .15), metal);
+    prox.position.set(0, -.015, .08); prox.castShadow = true; mp.add(prox);
+    const distal = new THREE.Mesh(new THREE.BoxGeometry(.06, .05, .1), metalDk);
+    distal.position.set(0, -.05, .16); distal.rotation.x = .6; mp.add(distal);
+    const clawCore = new THREE.Mesh(new THREE.ConeGeometry(.03, .15, 14), metal.clone());
+    clawCore.position.set(0, -.1, .22); clawCore.rotation.x = 2.0;
+    clawCore.castShadow = true; clawMeshes.push(clawCore); mp.add(clawCore);
+    const sheath = new THREE.Mesh(new THREE.ConeGeometry(.038, .165, 14), polymer);
+    sheath.position.copy(clawCore.position); sheath.rotation.copy(clawCore.rotation);
+    sheath.renderOrder = 4; mp.add(sheath);
+    foot.digits.push({ mp, phase: i * 1.7 });
+  });
+
+  /* --- DUAL-ACTION HYDRAULIC ANKLE ACTUATORS (real per-frame linkage) --- */
+  const mkActuator = (U) => {
+    const g = new THREE.Group(); g.position.copy(U); legC.add(g);
+    const barrelLen = .42;
+    const barrel = new THREE.Mesh(new THREE.CylinderGeometry(.036, .036, barrelLen, 18), metalDk);
+    barrel.position.y = -barrelLen / 2; barrel.castShadow = true; g.add(barrel);
+    for (const yy of [-.03, -barrelLen + .03]) {   // banded end-caps
+      const ring = new THREE.Mesh(new THREE.TorusGeometry(.04, .008, 8, 18), bronze);
+      ring.position.y = yy; ring.rotation.x = Math.PI / 2; g.add(ring);
+    }
+    const gland = new THREE.Mesh(new THREE.CylinderGeometry(.026, .026, .035, 14), bronze);
+    gland.position.y = -barrelLen; g.add(gland);    // rod exits here
+    const rod = new THREE.Mesh(new THREE.CylinderGeometry(.018, .018, 1, 14), metal);
+    g.add(rod);                                     // scaled/slid each frame
+    const clevis = new THREE.Mesh(new THREE.TorusGeometry(.024, .01, 10, 16), metalDk);
+    clevis.rotation.x = Math.PI / 2; g.add(clevis);
+    const led = new THREE.Mesh(new THREE.SphereGeometry(.012, 10, 8), teal.clone());
+    led.position.y = -.06; ledMats.push(led.material); g.add(led);
+    return { g, barrelLen, rod, clevis, U: U.clone() };
+  };
+  const actL = mkActuator(new THREE.Vector3(-.14, -.2, 0));
+  actL.lower = new THREE.Vector3(-.12, -.02, .12);   // lower pin, in the foot's rest frame
+  const actR = mkActuator(new THREE.Vector3(.14, -.2, 0));
+  actR.lower = new THREE.Vector3(.12, -.02, .12);
+  foot.pistons.push(actL, actR);
+
+  /* paw glow — gentle so it doesn't spotlight fur into noise */
+  const pawLight = new THREE.PointLight('#2affd5', .8, 1.2);
+  pawLight.position.set(0, -.92, .4); legC.add(pawLight);
+}
+
+/* Per-frame articulation for the foot assembly (called from animate). */
+function updateFoot(t, dt, sleeping, purring, pet) {
+  if (!foot.anklePivot) return;
+  const k = Math.min(1, dt * 6);
+  // ankle flexes through its sagittal "angle of motion": calm idle, a pump when
+  // purring, a firm plant when petted
+  const idle = Math.sin(t * (sleeping ? .6 : 1.3)) * (sleeping ? .04 : .12);
+  const target = idle + (purring ? Math.sin(t * 7) * .06 : 0) + pet * .3;
+  foot.anklePivot.rotation.x += (target - foot.anklePivot.rotation.x) * k;
+  const ang = foot.anklePivot.rotation.x, cos = Math.cos(ang), sin = Math.sin(ang);
+
+  // digits curl independently at their MP joints — a slow ripple, grab on pet
+  foot.digits.forEach(d => {
+    const curl = .12 + Math.sin(t * 1.6 + d.phase) * .12 + pet * .6
+                 + (purring ? Math.sin(t * 6 + d.phase) * .05 : 0);
+    d.mp.rotation.x += (curl - d.mp.rotation.x) * Math.min(1, dt * 7);
+  });
+
+  // hydraulic linkage: each rod reaches from its shin anchor to the moving lower
+  // pin, so the pistons visibly extend/retract as the ankle swings
+  const P = foot.pivot;
+  foot.pistons.forEach(act => {
+    const o = act.lower;
+    const L = new THREE.Vector3(
+      o.x,
+      P.y + o.y * cos - o.z * sin,
+      P.z + o.y * sin + o.z * cos);
+    const dir = new THREE.Vector3().subVectors(L, act.U);
+    const len = dir.length();
+    act.g.quaternion.setFromUnitVectors(new THREE.Vector3(0, -1, 0), dir.normalize());
+    const rodLen = Math.max(.02, len - act.barrelLen + .04);
+    act.rod.scale.y = rodLen;
+    act.rod.position.y = -((act.barrelLen - .04) + rodLen / 2);
+    act.clevis.position.y = -len;
+  });
+}
+
+/* ---------------- spinal armor plating ---------------- */
+const spineGrp = new THREE.Group(); cat.add(spineGrp);
+{
+  const plateGeo = new THREE.BoxGeometry(1, 1, 1);
+  // plates ride ON the back surface: body is an ellipsoid centred (0,.95,-.1)
+  // with radii (x .66, y .85, z .68) — walk an arc from crown to tail base
+  const CY = .95, CZ = -.1, RY = .93, RZ = .78;
+  for (let i = 0; i < 5; i++) {
+    const th = .28 + i * .3;                     // angle from +y toward -z
+    const y = CY + RY * Math.cos(th), z = CZ - RZ * Math.sin(th);
+    const w = .42 - i * .04, d = .3 - i * .02;
+    const rx = -th;
+    const p = new THREE.Mesh(plateGeo, metal);
+    p.scale.set(w, .08, d);
+    p.position.set(0, y, z);
+    p.rotation.x = rx;
+    p.castShadow = true;
+    spineGrp.add(p);
+    const ridge = new THREE.Mesh(plateGeo, metalDk);
+    ridge.scale.set(w * .38, .1, d * .6);
+    ridge.position.set(0, y, z).add(
+      new THREE.Vector3(0, .015, 0).applyEuler(new THREE.Euler(rx, 0, 0)));
+    ridge.rotation.x = rx;
+    spineGrp.add(ridge);
+    const dot = new THREE.Mesh(new THREE.SphereGeometry(.024, 10, 8), teal.clone());
+    const off = new THREE.Vector3(w * .34, .05, 0).applyEuler(new THREE.Euler(rx, 0, 0));
+    dot.position.set(off.x, y + off.y, z + off.z);
+    spineGrp.add(dot);
+  }
+  // auxiliary cooling vents — small ribbed block on the flank
+  const vent = new THREE.Group();
+  vent.position.set(.56, 1.22, -.3);
+  vent.rotation.y = 1.1; vent.rotation.x = -.15;
+  const vbase = new THREE.Mesh(plateGeo, metalDk);
+  vbase.scale.set(.22, .17, .06);
+  vent.add(vbase);
+  for (let i = 0; i < 3; i++) {
+    const fin = new THREE.Mesh(plateGeo, metal);
+    fin.scale.set(.18, .028, .075);
+    fin.position.y = -.05 + i * .05;
+    vent.add(fin);
+  }
+  spineGrp.add(vent);
+}
+
+/* ---------------- turquoise LED data paths (chest) ---------------- */
+const ledGroup = new THREE.Group(); cat.add(ledGroup);
+// ledMats is declared up top (shared with the foot assembly)
+{
+  const nodes = [
+    [0, 1.5, .5], [.13, 1.38, .56], [-.11, 1.32, .56],
+    [.07, 1.18, .6], [-.14, 1.12, .57], [-.02, 1.0, .61], [.11, .9, .58]];
+  const nodeMat = () => { const m = teal.clone(); ledMats.push(m); return m; };
+  const vecs = nodes.map(n => new THREE.Vector3(...n));
+  for (let i = 0; i < vecs.length; i++) {
+    const dot = new THREE.Mesh(new THREE.SphereGeometry(.022, 12, 8), nodeMat());
+    dot.position.copy(vecs[i]);
+    ledGroup.add(dot);
+    if (i > 0) {
+      const a = vecs[i - 1], b = vecs[i];
+      const len = a.distanceTo(b);
+      const seg = new THREE.Mesh(new THREE.CylinderGeometry(.009, .009, len, 8), nodeMat());
+      seg.position.copy(a).lerp(b, .5);
+      seg.lookAt(b); seg.rotateX(Math.PI / 2);
+      ledGroup.add(seg);
+    }
+  }
+}
+
+/* ---------------- internal power core (belly-accessible) ---------------- */
+const coreRing = new THREE.Mesh(new THREE.TorusGeometry(.105, .025, 12, 28), metalDk);
+coreRing.position.set(0, .72, .58);
+coreRing.rotation.x = -.12;
+cat.add(coreRing);
+const coreMat = new THREE.MeshStandardMaterial({
+  color: '#1a0a14', emissive: '#ff79c6', emissiveIntensity: 2.4 });
+const core = new THREE.Mesh(new THREE.SphereGeometry(.068, 20, 14), coreMat);
+core.position.set(0, .72, .59);
+cat.add(core);
+const coreLight = new THREE.PointLight('#ff79c6', 1.6, 1.8);
+coreLight.position.set(0, .76, .95);
+cat.add(coreLight);
+
+/* ---------------- tail (animated curl) ---------------- */
+const tailSegs = [], tailMats = [], tailShells = [];
+const TAIL_N = 20;
+/* Long guard hairs on every tail segment. Without these the tail read as a
+   "beaded necklace" — the fluff halo (up to ~85% of segment radius) merges
+   the sphere chain into one continuous fluffy tail. */
+function addTailFluff(seg) {
+  const L = 9;
+  for (let k = 1; k <= L; k++) {
+    const f = k / L;
+    const m = new THREE.MeshStandardMaterial({
+      color: shade(LOOK.fur, 1 + f * .15), roughness: .96,
+      alphaMap: furNoise, alphaTest: .02 + f * .4 });
+    const sh = new THREE.Mesh(seg.geometry, m);
+    sh.scale.setScalar(1 + f * 1.5);   // VERY long guard hairs — squirrel tail
+    sh.userData.furF = f;
+    seg.add(sh);
+    tailShells.push(sh);
+  }
+}
+for (let i = 0; i < TAIL_N; i++) {
+  const r = .115 * (1 - i / (TAIL_N + 5)) + .028;
+  // plain fur color (stripes would band per-segment); darker rings near the tip
+  const m = new THREE.MeshStandardMaterial({
+    color: shade(LOOK.fur, (i % 4 === 3 && i > TAIL_N / 2) ? .72 : 1.02), roughness: .94 });
+  tailMats.push(m);
+  const s = new THREE.Mesh(new THREE.SphereGeometry(r, 16, 12), m);
+  s.castShadow = true;
+  addTailFluff(s);
+  tailSegs.push(s); cat.add(s);
+}
+/* tail rests on the ground, curling around the cat's right side to the front */
+const tailCurve = new THREE.CatmullRomCurve3([
+  new THREE.Vector3(-.05, .3, -.78), new THREE.Vector3(-.55, .2, -.62),
+  new THREE.Vector3(-.88, .13, -.15), new THREE.Vector3(-.86, .1, .4),
+  new THREE.Vector3(-.6, .11, .72), new THREE.Vector3(-.42, .13, .88)]);
+
+/* ---------------- hats (Catbot Studio wardrobe) ---------------- */
+const hatGroup = new THREE.Group();
+hatGroup.position.set(.18, .66, .1);
+hatGroup.rotation.z = -.15;
+head.add(hatGroup);
+function buildHat(kind) {
+  hatGroup.clear();
+  // the six classic hats were sized for the old thin-furred head and now
+  // sink into the floof — scale them up as a set (new hats size themselves)
+  hatGroup.scale.setScalar(
+    kind === 'bow' ? 1.75 :             // the bow is dainty — needs extra
+    ['party', 'wizard', 'crown', 'top hat', 'beanie'].includes(kind)
+      ? 1.4 : 1);
+  /* hatGroup sits jauntily off-center (party-hat energy). Symmetric hats
+     (halo, mohawk, space helmet) need to be centered on the skull instead —
+     this sub-group cancels the jaunty offset/tilt. */
+  const sym = () => {
+    const g = new THREE.Group();
+    g.position.set(-.17, .02, -.08);
+    g.rotation.z = .15;
+    hatGroup.add(g);
+    return g;
+  };
+  const gold = new THREE.MeshStandardMaterial({ color: '#f5c542', metalness: .7, roughness: .35 });
+  const pink = new THREE.MeshStandardMaterial({ color: '#ff79c6', roughness: .6 });
+  const cyan = new THREE.MeshStandardMaterial({ color: '#8be9fd', roughness: .6 });
+  const dark = new THREE.MeshStandardMaterial({ color: '#23233a', roughness: .5 });
+  const purp = new THREE.MeshStandardMaterial({ color: '#6249c9', roughness: .6 });
+  if (kind === 'party') {
+    const c = new THREE.Mesh(new THREE.ConeGeometry(.16, .42, 20), pink);
+    c.position.y = .2; hatGroup.add(c);
+    const pom = new THREE.Mesh(new THREE.SphereGeometry(.05, 12, 8),
+      new THREE.MeshStandardMaterial({ color: '#f1fa8c' }));
+    pom.position.y = .44; hatGroup.add(pom);
+  } else if (kind === 'wizard') {
+    const brim = new THREE.Mesh(new THREE.CylinderGeometry(.3, .3, .03, 24), purp);
+    hatGroup.add(brim);
+    const c = new THREE.Mesh(new THREE.ConeGeometry(.17, .5, 20), purp);
+    c.position.y = .25; c.rotation.z = -.12; hatGroup.add(c);
+  } else if (kind === 'crown') {
+    const band = new THREE.Mesh(new THREE.CylinderGeometry(.17, .19, .12, 8, 1, true), gold);
+    band.position.y = .05; hatGroup.add(band);
+    for (let i = 0; i < 4; i++) {
+      const spike = new THREE.Mesh(new THREE.ConeGeometry(.045, .12, 8), gold);
+      const a = i / 4 * Math.PI * 2;
+      spike.position.set(Math.cos(a) * .17, .16, Math.sin(a) * .17);
+      hatGroup.add(spike);
+    }
+  } else if (kind === 'top hat') {
+    const brim = new THREE.Mesh(new THREE.CylinderGeometry(.28, .28, .03, 24), dark);
+    hatGroup.add(brim);
+    const tube = new THREE.Mesh(new THREE.CylinderGeometry(.16, .17, .34, 24), dark);
+    tube.position.y = .18; hatGroup.add(tube);
+    const band = new THREE.Mesh(new THREE.CylinderGeometry(.165, .175, .07, 24), pink);
+    band.position.y = .06; hatGroup.add(band);
+  } else if (kind === 'beanie') {
+    const domeGeo = new THREE.SphereGeometry(.22, 20, 12, 0, Math.PI * 2, 0, Math.PI / 2);
+    const dome = new THREE.Mesh(domeGeo, cyan);
+    hatGroup.add(dome);
+    const pom = new THREE.Mesh(new THREE.SphereGeometry(.06, 12, 8), pink);
+    pom.position.y = .24; hatGroup.add(pom);
+  } else if (kind === 'bow') {
+    for (const sx of [-1, 1]) {
+      const wing = new THREE.Mesh(new THREE.ConeGeometry(.1, .22, 4), pink);
+      wing.rotation.z = sx * Math.PI / 2;
+      wing.position.x = sx * .12;
+      wing.scale.z = .5;
+      hatGroup.add(wing);
+    }
+    const knot = new THREE.Mesh(new THREE.SphereGeometry(.06, 12, 8), pink);
+    hatGroup.add(knot);
+  } else if (kind === 'halo') {
+    // floating neon halo — hovers flat above the head, bobs in the anim loop
+    const g = sym();
+    const ring = new THREE.Mesh(new THREE.TorusGeometry(.26, .025, 12, 40),
+      new THREE.MeshStandardMaterial({ color: '#221a00', emissive: '#ffd75e',
+        emissiveIntensity: 2.6 }));
+    ring.rotation.x = Math.PI / 2;
+    ring.position.y = .3;
+    ring.userData.float = true;
+    g.add(ring);
+    const glow = new THREE.PointLight('#ffd75e', 1.2, 1.6);
+    glow.position.y = .3;
+    g.add(glow);
+  } else if (kind === 'mohawk') {
+    // neon punk mohawk — a row of glowing spikes along the crown midline,
+    // tall enough to clear the head fur
+    const g = sym();
+    for (let i = 0; i < 6; i++) {
+      const h = .38 - Math.abs(i - 2.5) * .05;
+      const spike = new THREE.Mesh(new THREE.ConeGeometry(.055, h, 8),
+        new THREE.MeshStandardMaterial({ color: '#1a0522', emissive: '#ff2fd6',
+          emissiveIntensity: 2.2 }));
+      spike.position.set(0, .16 - Math.abs(i - 2.5) * .045, .3 - i * .13);
+      spike.rotation.x = (i - 2.5) * .2;
+      g.add(spike);
+    }
+  } else if (kind === 'propeller') {
+    // beanie with a spinning propeller (the blades rotate in the anim loop)
+    const domeGeo = new THREE.SphereGeometry(.22, 20, 12, 0, Math.PI * 2, 0, Math.PI / 2);
+    hatGroup.add(new THREE.Mesh(domeGeo, cyan));
+    const stem = new THREE.Mesh(new THREE.CylinderGeometry(.015, .015, .1, 8), dark);
+    stem.position.y = .26; hatGroup.add(stem);
+    const prop = new THREE.Group();
+    prop.position.y = .32;
+    for (const sx of [-1, 1]) {
+      const blade = new THREE.Mesh(new THREE.BoxGeometry(.22, .012, .05), pink);
+      blade.position.x = sx * .12;
+      blade.rotation.x = sx * .25;       // blade pitch
+      prop.add(blade);
+    }
+    prop.userData.spin = true;
+    hatGroup.add(prop);
+  } else if (kind === 'space helmet') {
+    // clear dome enclosing the WHOLE head (ears included) + a neon collar
+    // rim at the neck — Cyber-Feline flight certification
+    const g = sym();
+    const dome = new THREE.Mesh(new THREE.SphereGeometry(1.06, 32, 24),
+      new THREE.MeshStandardMaterial({ color: '#bfe9ff', transparent: true,
+        opacity: .14, roughness: .05, metalness: .1, envMap: envTex,
+        envMapIntensity: 1.4, depthWrite: false, side: THREE.DoubleSide }));
+    dome.position.y = -.42;
+    g.add(dome);
+    const rim = new THREE.Mesh(new THREE.TorusGeometry(.74, .05, 12, 44),
+      new THREE.MeshStandardMaterial({ color: '#0a2a2a', emissive: '#2affd5',
+        emissiveIntensity: 1.8 }));
+    rim.rotation.x = Math.PI / 2;
+    rim.position.y = -1.28;
+    g.add(rim);
+  } else if (kind === 'cowboy') {
+    const brim = new THREE.Mesh(new THREE.CylinderGeometry(.4, .42, .035, 28),
+      new THREE.MeshStandardMaterial({ color: '#8a5a2b', roughness: .8 }));
+    hatGroup.add(brim);
+    // curled brim edges
+    for (const sx of [-1, 1]) {
+      const curl = new THREE.Mesh(new THREE.TorusGeometry(.1, .035, 10, 16, Math.PI),
+        new THREE.MeshStandardMaterial({ color: '#8a5a2b', roughness: .8 }));
+      curl.position.set(sx * .38, .04, 0);
+      curl.rotation.y = Math.PI / 2;
+      curl.rotation.z = sx > 0 ? 0 : Math.PI;
+      hatGroup.add(curl);
+    }
+    const crownM = new THREE.Mesh(new THREE.CylinderGeometry(.19, .23, .22, 20),
+      new THREE.MeshStandardMaterial({ color: '#7a4c20', roughness: .8 }));
+    crownM.position.y = .12;
+    hatGroup.add(crownM);
+    const band = new THREE.Mesh(new THREE.CylinderGeometry(.225, .235, .05, 20),
+      new THREE.MeshStandardMaterial({ color: '#3a2410', roughness: .6 }));
+    band.position.y = .045;
+    hatGroup.add(band);
+  }
+  hatGroup.children.forEach(m => m.castShadow = true);
+}
+
+/* ---------------- neon accessories (🎨 panel wardrobe) ----------------
+   Anchored to the part they belong to, so they ride along with animation:
+   collar on the body, visor on the head, rings on the ear, plus material
+   overrides for glowing tail rings and neon claws. All use LOOK.acc_color. */
+const accGroup = new THREE.Group(); cat.add(accGroup);      // neck-level
+const accHead = new THREE.Group(); head.add(accHead);       // face-level
+const accEar = new THREE.Group(); ears[0].add(accEar);      // ear-level
+
+function buildAcc(kind, colorHex) {
+  accGroup.clear(); accHead.clear(); accEar.clear();
+  // reset material overrides from previous accessory
+  clawMeshes.forEach(c => { c.material.emissive.set('#000000');
+                            c.material.emissiveIntensity = 0; });
+  tailMats.forEach(m => { m.emissive.set('#000000'); m.emissiveIntensity = 0; });
+  tailShells.forEach(sh => { sh.material.emissive.set('#000000');
+                             sh.material.emissiveIntensity = 0; });
+  const glowMat = () => new THREE.MeshStandardMaterial({
+    color: '#0a0a14', emissive: colorHex, emissiveIntensity: 2.2 });
+
+  if (kind === 'neon collar') {
+    // big enough to clear the fluffed-up chest fur (r .52 got swallowed)
+    // front crescent only: a full ring's BACK arc visually crosses the face
+    // from the usual camera angles, and its sides drown in fur anyway
+    const collar = new THREE.Mesh(
+      new THREE.TorusGeometry(.82, .08, 12, 40, Math.PI), glowMat());
+    collar.position.set(0, 1.54, .1);
+    // π/2 + tilt makes the front of the crescent dip DOWN the chest — with
+    // "− tilt" it rose up behind the cheek fluff and vanished
+    collar.rotation.x = Math.PI / 2 + .38;
+    accGroup.add(collar);
+    const tag = new THREE.Mesh(new THREE.SphereGeometry(.06, 12, 8), glowMat());
+    tag.position.set(0, 1.22, .82);
+    accGroup.add(tag);
+    const glow = new THREE.PointLight(colorHex, 1.6, 2.2);
+    glow.position.set(0, 1.5, .6);
+    accGroup.add(glow);
+  } else if (kind === 'cyber visor') {
+    // translucent HUD band wrapping the face (cylinder arc opens at the back)
+    const band = new THREE.Mesh(
+      new THREE.CylinderGeometry(.84, .84, .2, 32, 1, true,
+                                 -Math.PI * .38, Math.PI * .76),
+      new THREE.MeshStandardMaterial({ color: '#0a0a14', emissive: colorHex,
+        emissiveIntensity: 1.2, transparent: true, opacity: .5,
+        side: THREE.DoubleSide, depthWrite: false }));
+    band.position.set(0, .05, .0);
+    accHead.add(band);
+  } else if (kind === 'ear rings') {
+    for (const [y, r] of [[.3, .07], [.2, .055]]) {
+      const hoop = new THREE.Mesh(new THREE.TorusGeometry(r, .012, 10, 24), glowMat());
+      hoop.position.set(.16, y - r, .02);       // pierced through the ear edge
+      accEar.add(hoop);
+    }
+  } else if (kind === 'tail rings') {
+    // glow bands: two tail segments + their fluff go emissive
+    for (const i of [7, 12]) {
+      tailMats[i].emissive.set(colorHex);
+      tailMats[i].emissiveIntensity = 1.6;
+      tailSegs[i].children.forEach(sh => {
+        sh.material.emissive.set(colorHex);
+        sh.material.emissiveIntensity = 1.2;
+      });
+    }
+  } else if (kind === 'neon claws') {
+    clawMeshes.forEach(c => { c.material.emissive.set(colorHex);
+                              c.material.emissiveIntensity = 1.8; });
+  }
+}
+
+/* ---------------- lightsaber ---------------- */
+const saber = new THREE.Group();
+saber.position.set(0, -1.02, .34);          // in the cyber paw
+saber.rotation.x = -.5;
+legC.add(saber);
+const hilt = new THREE.Mesh(new THREE.CylinderGeometry(.045, .05, .3, 14), metalDk);
+saber.add(hilt);
+const emitter = new THREE.Mesh(new THREE.CylinderGeometry(.05, .042, .05, 14), metal);
+emitter.position.y = .17; saber.add(emitter);
+const bladeGrp = new THREE.Group();
+bladeGrp.position.y = .2;
+saber.add(bladeGrp);
+const bladeCore = new THREE.Mesh(new THREE.CylinderGeometry(.022, .016, 1.5, 10),
+  new THREE.MeshBasicMaterial({ color: '#ffffff' }));
+bladeCore.position.y = .75; bladeGrp.add(bladeCore);
+const bladeGlowMat = new THREE.MeshBasicMaterial({ color: '#bb66ff', transparent: true,
+  opacity: .5, blending: THREE.AdditiveBlending, depthWrite: false });
+for (const [r, o] of [[.04, .55], [.07, .3], [.12, .14]]) {
+  const g = new THREE.Mesh(new THREE.CylinderGeometry(r, r * .8, 1.52, 10),
+    bladeGlowMat.clone());
+  g.material.opacity = o;
+  g.position.y = .75;
+  bladeGrp.add(g);
+}
+const saberLight = new THREE.PointLight('#bb66ff', 0, 6);
+saberLight.position.y = .9;
+bladeGrp.add(saberLight);
+saber.visible = false;
+let saberOn = false, saberT = 0;
+
+/* ---------------- smash rocks ---------------- */
+const shards = [];
+let smashRock = null, smashPhase = 0, flashLight = null;
+function startSmash() {
+  if (!saberOn || smashRock) return;
+  const geo = new THREE.IcosahedronGeometry(.5, 1);
+  const p = geo.attributes.position;
+  for (let j = 0; j < p.count; j++)
+    p.setXYZ(j, p.getX(j) * (1 + Math.random() * .35),
+                p.getY(j) * (1 + Math.random() * .35),
+                p.getZ(j) * (1 + Math.random() * .35));
+  geo.computeVertexNormals();
+  smashRock = new THREE.Mesh(geo, new THREE.MeshStandardMaterial(
+    { color: '#3a3947', roughness: .9, flatShading: true }));
+  smashRock.position.set(2.8, 3.4, .9);
+  smashRock.castShadow = true;
+  scene.add(smashRock);
+  smashPhase = 0;
+}
+function explodeRock() {
+  const p = smashRock.position.clone();
+  scene.remove(smashRock); smashRock = null;
+  for (let i = 0; i < 16; i++) {
+    const s = new THREE.Mesh(new THREE.TetrahedronGeometry(.09 + Math.random() * .14),
+      new THREE.MeshStandardMaterial({ color: '#4a4958', roughness: .85, flatShading: true,
+        transparent: true }));
+    s.position.copy(p);
+    s.userData.vel = new THREE.Vector3((Math.random() - .3) * 5, Math.random() * 4.5,
+                                       (Math.random() - .4) * 4);
+    s.userData.spin = new THREE.Vector3(Math.random() * 8, Math.random() * 8, Math.random() * 8);
+    s.userData.life = 1;
+    s.castShadow = true;
+    shards.push(s); scene.add(s);
+  }
+  flashLight = new THREE.PointLight('#d9a6ff', 30, 10);
+  flashLight.position.copy(p);
+  scene.add(flashLight);
+  sound('crack');
+}
+
+/* ============================================================ audio */
+let actx = null;
+function sound(kind) {
+  try {
+    actx = actx || new (window.AudioContext || window.webkitAudioContext)();
+    const t = actx.currentTime;
+    if (kind === 'purr') {
+      const dur = 2.2;
+      const osc = actx.createOscillator(); osc.type = 'sawtooth'; osc.frequency.value = 52;
+      const lfo = actx.createOscillator(); lfo.frequency.value = 11;
+      const lfoGain = actx.createGain(); lfoGain.gain.value = .5;
+      lfo.connect(lfoGain);
+      const gain = actx.createGain();
+      gain.gain.setValueAtTime(0, t);
+      gain.gain.linearRampToValueAtTime(.05, t + .3);
+      gain.gain.setValueAtTime(.05, t + dur - .5);
+      gain.gain.linearRampToValueAtTime(0, t + dur);
+      lfoGain.connect(gain.gain);
+      const filt = actx.createBiquadFilter(); filt.type = 'lowpass'; filt.frequency.value = 240;
+      osc.connect(filt); filt.connect(gain); gain.connect(actx.destination);
+      osc.start(t); lfo.start(t); osc.stop(t + dur); lfo.stop(t + dur);
+    } else if (kind === 'ignite' || kind === 'retract') {
+      const osc = actx.createOscillator(); osc.type = 'sawtooth';
+      const up = kind === 'ignite';
+      osc.frequency.setValueAtTime(up ? 40 : 110, t);
+      osc.frequency.exponentialRampToValueAtTime(up ? 110 : 40, t + .35);
+      const gain = actx.createGain();
+      gain.gain.setValueAtTime(.06, t);
+      gain.gain.linearRampToValueAtTime(0, t + .5);
+      const filt = actx.createBiquadFilter(); filt.type = 'lowpass'; filt.frequency.value = 500;
+      osc.connect(filt); filt.connect(gain); gain.connect(actx.destination);
+      osc.start(t); osc.stop(t + .5);
+    } else if (kind === 'crack') {
+      const buf = actx.createBuffer(1, actx.sampleRate * .4, actx.sampleRate);
+      const d = buf.getChannelData(0);
+      for (let i = 0; i < d.length; i++)
+        d[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / d.length, 2.2);
+      const src = actx.createBufferSource(); src.buffer = buf;
+      const gain = actx.createGain(); gain.gain.value = .18;
+      const filt = actx.createBiquadFilter(); filt.type = 'lowpass'; filt.frequency.value = 900;
+      src.connect(filt); filt.connect(gain); gain.connect(actx.destination);
+      src.start(t);
+    } else if (kind === 'meow') {
+      const osc = actx.createOscillator(); osc.type = 'triangle';
+      osc.frequency.setValueAtTime(520, t);
+      osc.frequency.linearRampToValueAtTime(760, t + .12);
+      osc.frequency.linearRampToValueAtTime(430, t + .38);
+      const gain = actx.createGain();
+      gain.gain.setValueAtTime(0, t);
+      gain.gain.linearRampToValueAtTime(.09, t + .06);
+      gain.gain.linearRampToValueAtTime(0, t + .42);
+      osc.connect(gain); gain.connect(actx.destination);
+      osc.start(t); osc.stop(t + .45);
+    }
+  } catch (e) { /* audio blocked — fine */ }
+}
+
+/* ============================================================ hearts on pet */
+const hearts = [];
+const heartTex = (() => {
+  const cv = document.createElement('canvas'); cv.width = cv.height = 64;
+  const g = cv.getContext('2d');
+  g.fillStyle = '#ff79c6';
+  g.font = '52px serif'; g.textAlign = 'center'; g.textBaseline = 'middle';
+  g.fillText('♥', 32, 36);
+  return new THREE.CanvasTexture(cv);
+})();
+function spawnHearts() {
+  for (let i = 0; i < 3; i++) {
+    const h = new THREE.Sprite(new THREE.SpriteMaterial({
+      map: heartTex, transparent: true, depthWrite: false }));
+    h.position.set((Math.random() - .5) * 1.2, 2.5 + Math.random() * .4,
+                   .6 + Math.random() * .4);
+    h.scale.setScalar(.22 + Math.random() * .15);
+    h.userData.vy = .5 + Math.random() * .4;
+    h.userData.life = 1;
+    hearts.push(h); scene.add(h);
+  }
+}
+/* Zzz sprites while asleep */
+const zzz = [];
+const zTex = (() => {
+  const cv = document.createElement('canvas'); cv.width = cv.height = 64;
+  const g = cv.getContext('2d');
+  g.fillStyle = '#8be9fd'; g.font = 'bold 44px Segoe UI';
+  g.textAlign = 'center'; g.textBaseline = 'middle';
+  g.fillText('z', 32, 34);
+  return new THREE.CanvasTexture(cv);
+})();
+
+/* ============================================================ interaction */
+const raycaster = new THREE.Raycaster();
+const mouseNDC = new THREE.Vector2(0, 0);
+let petPulse = 0, purrUntil = 0;
+
+function petTheCat() {
+  petPulse = 1;
+  purrUntil = clock.elapsedTime + 2.2;
+  spawnHearts();
+  sound('purr');
+}
+function toggleSaber() {
+  saberOn = !saberOn;
+  document.getElementById('btnSaber').classList.toggle('on', saberOn);
+  document.getElementById('btnSmash').style.display = saberOn ? 'block' : 'none';
+  sound(saberOn ? 'ignite' : 'retract');
+  if (saberOn) saber.visible = true;
+}
+
+canvas.addEventListener('pointermove', e => {
+  mouseNDC.set((e.clientX / innerWidth) * 2 - 1, -(e.clientY / innerHeight) * 2 + 1);
+});
+let downAt = 0, downPos = [0, 0];
+canvas.addEventListener('pointerdown', e => {
+  downAt = performance.now(); downPos = [e.clientX, e.clientY];
+});
+canvas.addEventListener('pointerup', e => {
+  const moved = Math.hypot(e.clientX - downPos[0], e.clientY - downPos[1]);
+  if (performance.now() - downAt < 350 && moved < 8) {
+    raycaster.setFromCamera(new THREE.Vector2(
+      (e.clientX / innerWidth) * 2 - 1, -(e.clientY / innerHeight) * 2 + 1), camera);
+    if (raycaster.intersectObject(cat, true).length) petTheCat();
+  }
+});
+canvas.addEventListener('dblclick', () => toggleSaber());
+document.getElementById('btnPet').onclick = petTheCat;
+document.getElementById('btnSaber').onclick = toggleSaber;
+document.getElementById('btnSmash').onclick = startSmash;
+document.getElementById('btnView').onclick = () => {
+  camera.position.set(0.6, 2.4, 7.1);
+  controls.target.set(0, 1.25, 0);
+};
+setTimeout(() => { const h = document.getElementById('hint'); if (h) h.style.opacity = 0; }, 9000);
+if (PARAMS.has('saber')) setTimeout(toggleSaber, 100);   // QA
+if (PARAMS.has('smash')) setTimeout(startSmash, 1500);   // QA
+/* desktop pet: the status pill opens the chat */
+document.getElementById('status').onclick = () => {
+  if (!PET_MODE) return;
+  if (window.catbotPet?.openChat) window.catbotPet.openChat();            // Electron
+  else if (window.pywebview?.api?.open_chat) window.pywebview.api.open_chat();
+  else window.open('/', '_blank');
+};
+
+/* exposed for the Electron shell's right-click menu, which drives them via
+   webContents.executeJavaScript — see pet-electron/main.js context-menu */
+window.catbotActions = { pet: petTheCat, saber: toggleSaber, smash: startSmash };
+
+/* ============================================================ look + state sync */
+/* Split in two: applyTransforms is cheap (scales only) and safe to run on
+   every slider input event; applyLook does the expensive work (regenerating
+   canvas textures, rebuilding hat/accessory meshes) and is debounced while
+   dragging — running it per input event made the Studio sliders stutter. */
+function applyTransforms() {
+  setPupilAperture(clamp(LOOK.pupil, .4, 1.8));
+  cat.scale.set(LOOK.width, LOOK.height, (LOOK.width + 1) / 2);
+  ears.forEach(e => e.scale.set(LOOK.ear_width, LOOK.ear, 1));
+}
+function applyLook() {
+  const tex = stripeTexture(LOOK.fur);
+  furMat.map = tex;
+  furMat.needsUpdate = true;
+  shellMeshes.forEach((s) => {
+    s.material.map = tex;
+    s.material.color = shade(LOOK.fur, 1 + (s.userData.furF ?? 0) * .12);
+    s.material.needsUpdate = true;
+  });
+  irisTex.dispose();
+  irisTex = galaxyIrisTexture(LOOK.eye);
+  irisMats.forEach(m => {
+    m.map = irisTex; m.emissiveMap = irisTex;
+    m.emissive = shade(LOOK.eye, .5);
+    m.needsUpdate = true;
+  });
+  eyeTrim.forEach(t => { t.material.emissive = shade(LOOK.eye, 1.15); });
+  lidMatU.map.dispose(); lidMatL.map.dispose();     // lids track the coat colour
+  lidMatU.map = lidTexture();
+  lidMatL.map = lidTexture();
+  lidMatL.map.repeat.y = -1; lidMatL.map.offset.y = 1;
+  lidMatU.needsUpdate = lidMatL.needsUpdate = true;
+  tailMats.forEach((m, i) =>
+    m.color = shade(LOOK.fur, (i % 4 === 3 && i > TAIL_N / 2) ? .72 : 1.02));
+  tailShells.forEach(s =>
+    s.material.color = shade(LOOK.fur, 1 + (s.userData.furF ?? 0) * .15));
+  pusheenStripes.forEach(s => {
+    s.material.color = shade(LOOK.fur, .62);
+    s.material.emissive = shade(LOOK.fur, .85);
+  });
+  applyTransforms();
+  buildHat(LOOK.hat);
+  buildAcc(LOOK.acc, LOOK.acc_color);   // after tail recolor, so rings win
+}
+let applyTimer = null;
+function scheduleApplyLook() {          // coalesce color-picker input storms
+  clearTimeout(applyTimer);
+  applyTimer = setTimeout(applyLook, 120);
+}
+
+/* QA: force a hat/accessory from the URL (?hat=halo&acc=neon%20collar) so
+   screenshots don't have to round-trip through the saved look file */
+function applyQAOverrides() {
+  if (PARAMS.get('hat')) LOOK.hat = PARAMS.get('hat');
+  if (PARAMS.get('acc')) LOOK.acc = PARAMS.get('acc');
+  if (PARAMS.get('acccolor')) LOOK.acc_color = '#' + PARAMS.get('acccolor');
+}
+
+let lastLocalEdit = 0;   // set by the 🎨 Studio panel; poll defers to it
+async function pollLook() {
+  if (Date.now() - lastLocalEdit < 4000) return;  // don't fight a live edit
+  try {
+    const r = await fetch('/api/look', { cache: 'no-store' });
+    if (r.ok) {
+      const j = await r.json();
+      const changed = JSON.stringify(j) !== JSON.stringify(
+        Object.fromEntries(Object.keys(j).map(k => [k, LOOK[k]])));
+      Object.assign(LOOK, j);
+      applyQAOverrides();
+      if (changed) { applyLook(); syncStudioInputs(); }
+    }
+  } catch (e) { /* server not running — keep defaults */ }
+}
+const FORCE_STATE = PARAMS.get('state');   // QA: ?state=asleep|speaking|…
+const MOUTHTEST = PARAMS.has('mouth') ? parseFloat(PARAMS.get('mouth')) : null;  // QA
+// lip-sync: the voice engine sends an amplitude envelope + the wall-clock time
+// the audio starts. We index it by real time so the mouth tracks the voice
+// exactly. serverSkew corrects any client↔server clock difference.
+let viseme = { startClient: 0, env: null, frameMs: 45 };
+async function pollState() {
+  if (FORCE_STATE) { voiceState = FORCE_STATE; }
+  else try {
+    const r = await fetch('/api/pet_state', { cache: 'no-store' });
+    if (r.ok) {
+      const j = await r.json();
+      voiceState = j.state || 'unknown';
+      if (j.viseme && j.viseme_start) {
+        const skew = Date.now() - (j.now * 1000);   // server-epoch → client-epoch
+        viseme = { startClient: j.viseme_start * 1000 + skew,
+                   env: j.viseme, frameMs: j.viseme_ms || 45 };
+      } else {
+        viseme.env = null;
+      }
+    }
+  } catch (e) { voiceState = 'unknown'; }
+  const pill = document.getElementById('status');
+  pill.textContent = STATE_TEXT[voiceState] || STATE_TEXT.unknown;
+  pill.style.borderColor = STATE_GLOW[voiceState] || '#3a5f6f';
+}
+applyQAOverrides();
+applyLook();
+pollLook(); pollState();
+setInterval(pollLook, 3000);
+setInterval(pollState, 100);   // ~10x/sec so the pill + mouth track the voice
+
+/* ============================================================ 🎨 Studio panel
+   The pet's old customizer + voice menu died with the tkinter pet — this
+   panel is their replacement, and it works everywhere the cat renders
+   (browser AND the desktop pet). Edits apply instantly and persist via
+   POST /api/look; the voice choice goes to POST /api/voice, which the ears
+   daemon polls and applies live (he announces himself in the new voice). */
+const studio = document.getElementById('studio');
+let saveTimer = null;
+function saveLook() {
+  lastLocalEdit = Date.now();
+  clearTimeout(saveTimer);
+  saveTimer = setTimeout(() => {
+    fetch('/api/look', { method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(LOOK) }).catch(() => {});
+  }, 250);          // debounce slider drags into one write
+}
+const CHEAP_KEYS = ['width', 'height', 'ear', 'ear_width', 'pupil'];
+function studioEdit(key, value) {
+  LOOK[key] = value;
+  // sliders update live at full frame rate; colors/hats/accessories rebuild
+  // debounced (regenerating fur + iris textures per input event = jank)
+  if (CHEAP_KEYS.includes(key)) applyTransforms();
+  else scheduleApplyLook();
+  saveLook();
+}
+function buildStudio() {
+  const opt = (v) => `<option value="${v}">${v}</option>`;
+  studio.innerHTML = `
+    <h2>✨ Catbot Studio</h2>
+    <div class="srow"><label>Fur</label><input type="color" id="stFur"></div>
+    <div class="srow"><label>Eyes</label><input type="color" id="stEye"></div>
+    <div class="srow"><label>Neon</label><input type="color" id="stNeon"></div>
+    <div class="srow"><label>Chunky</label><input type="range" id="stW" min=".6" max="1.4" step=".05"></div>
+    <div class="srow"><label>Tall</label><input type="range" id="stH" min=".6" max="1.4" step=".05"></div>
+    <div class="srow"><label>Ears ↕</label><input type="range" id="stEar" min=".5" max="1.8" step=".05"></div>
+    <div class="srow"><label>Ears ↔</label><input type="range" id="stEarW" min=".6" max="1.6" step=".05"></div>
+    <div class="srow"><label>Pupils</label><input type="range" id="stPup" min=".4" max="1.8" step=".05"></div>
+    <div class="srow"><label>Hat</label><select id="stHat">${HATS.map(opt).join('')}</select></div>
+    <div class="srow"><label>Extra</label><select id="stAcc">${ACCS.map(opt).join('')}</select></div>
+    <div class="srow"><label>Voice</label><select id="stVoice">${VOICES.map(opt).join('')}</select></div>
+    <div class="sfoot">
+      <button id="stReset">↺ reset look</button>
+      <button id="stClose">done ✔</button>
+    </div>`;
+  const bind = (id, key, isNum = false) => {
+    const el = document.getElementById(id);
+    el.oninput = () => studioEdit(key, isNum ? parseFloat(el.value) : el.value);
+  };
+  bind('stFur', 'fur'); bind('stEye', 'eye'); bind('stNeon', 'acc_color');
+  bind('stW', 'width', true); bind('stH', 'height', true);
+  bind('stEar', 'ear', true); bind('stEarW', 'ear_width', true);
+  bind('stPup', 'pupil', true);
+  bind('stHat', 'hat'); bind('stAcc', 'acc');
+  document.getElementById('stVoice').onchange = (e) => {
+    fetch('/api/voice', { method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ voice: e.target.value }) }).catch(() => {});
+  };
+  document.getElementById('stReset').onclick = () => {
+    Object.assign(LOOK, { fur: '#9a7bd8', eye: '#b388ff', width: 1, height: 1,
+      ear: 1, ear_width: 1, pupil: 1, hat: 'none',
+      acc: 'none', acc_color: '#2affd5' });
+    applyLook(); saveLook(); syncStudioInputs();
+  };
+  document.getElementById('stClose').onclick = () => studio.hidden = true;
+  syncStudioInputs();
+  // preselect the current voice if the server knows one
+  fetch('/api/voice').then(r => r.json()).then(j => {
+    if (j.voice) document.getElementById('stVoice').value = j.voice;
+  }).catch(() => {});
+}
+function syncStudioInputs() {
+  if (!studio.innerHTML) return;
+  const set = (id, v) => { const el = document.getElementById(id); if (el) el.value = v; };
+  set('stFur', LOOK.fur); set('stEye', LOOK.eye); set('stNeon', LOOK.acc_color);
+  set('stW', LOOK.width); set('stH', LOOK.height);
+  set('stEar', LOOK.ear); set('stEarW', LOOK.ear_width); set('stPup', LOOK.pupil);
+  set('stHat', LOOK.hat); set('stAcc', LOOK.acc);
+}
+function toggleStudio() {
+  if (!studio.innerHTML) buildStudio();
+  studio.hidden = !studio.hidden;
+}
+document.getElementById('btnStudio').onclick = toggleStudio;
+window.catbotActions.customize = toggleStudio;
+if (PARAMS.has('studio')) toggleStudio();   // QA: open the panel on load
+
+/* ============================================================ animation */
+const clock = new THREE.Clock();
+const lastHeadRot = { x: 0, y: 0 };   // for whisker-bounce head velocity
+let whiskerKick = 0;                  // spring-lagged whisker flex
+let mouthLevel = 0;                   // smoothed lip-sync openness
+let blinkAt = 2 + Math.random() * 4, blinkT = -1;
+let earTwitchAt = 6, earTwitchT = -1;
+let zzzAt = 0;
+
+function animate() {
+  requestAnimationFrame(animate);
+  const dt = Math.min(clock.getDelta(), .05);
+  const t = clock.elapsedTime;
+  const sleeping = ['asleep', 'off', 'loading'].includes(voiceState);
+  const purring = t < purrUntil;
+
+  /* breathing + pet squish */
+  petPulse = Math.max(0, petPulse - dt * 1.4);
+  const breathe = 1 + Math.sin(t * (sleeping ? 1.1 : 2.2)) * .012 + petPulse * .06;
+  body.scale.set(1.05 * breathe, 1.22, 1.0 * breathe);
+  // slightly narrower/shallower chest (was .92 / .8) so its breathing bulge
+  // clears the cybernetic leg instead of swallowing it
+  chest.scale.set(.85 * breathe, 1.05, .74);
+
+  /* head: gentle sway + pointer tracking */
+  const trackX = clamp(mouseNDC.x, -1, 1), trackY = clamp(mouseNDC.y, -1, 1);
+  const wobble = Math.sin(t * .9) * .04;
+  headPivot.rotation.y += ((sleeping ? 0 : trackX * .3) + wobble - headPivot.rotation.y) * dt * 4;
+  headPivot.rotation.x += ((sleeping ? .18 : -trackY * .18) - headPivot.rotation.x) * dt * 4;
+  headPivot.rotation.z = Math.sin(t * .7) * .02 + petPulse * .12;
+
+  /* whiskers: subtle natural bounce. A critically-damped-ish spring chases
+     the head's angular velocity, so whiskers flex a beat AFTER the head
+     moves and settle back — plus a barely-there idle sway per whisker. */
+  const safeDt = Math.max(dt, .001);     // dt is 0 on frame one — avoid 0/0 NaN
+  const headVelX = (headPivot.rotation.x - lastHeadRot.x) / safeDt;
+  const headVelY = (headPivot.rotation.y - lastHeadRot.y) / safeDt;
+  lastHeadRot.x = headPivot.rotation.x; lastHeadRot.y = headPivot.rotation.y;
+  const kickTarget = clamp(-headVelX * .09 - Math.abs(headVelY) * .04, -.05, .05);
+  whiskerKick += (kickTarget - whiskerKick) * Math.min(1, dt * 7);
+  whiskers.forEach(w => {
+    w.rotation.z = w.userData.baseZ +
+      w.userData.side * (whiskerKick + Math.sin(t * 2.1 + w.userData.phase) * .007 +
+                         petPulse * Math.sin(t * 11 + w.userData.phase) * .02);
+  });
+
+  /* eyes track pointer; blink; sleep = closed */
+  if (t > blinkAt && !SHOT) { blinkT = 0; blinkAt = t + 2.5 + Math.random() * 4; }
+  let lid = 1;
+  if (blinkT >= 0) {
+    blinkT += dt * 9;
+    lid = Math.abs(Math.cos(blinkT * Math.PI / 2));
+    if (blinkT >= 2) blinkT = -1;
+  }
+  if (sleeping) lid = .06;
+  if (LID !== null) lid = LID;                                   // QA: ?lid=.2
+  else if (purring || petPulse > .3) lid = Math.min(lid, .35);   // happy squint
+  eyes.forEach(eye => {
+    // baseYaw = the sensor's toe-out; tracking gimbals the lens around it
+    eye.rotation.y = eye.userData.baseYaw + (sleeping ? 0 : trackX * .25);
+    eye.rotation.x = sleeping ? 0 : -trackY * .15;
+  });
+  /* lids swing in the housing, independent of where the lens is aimed, and
+     ride the vertical gaze a little the way a real upper lid follows the eye */
+  const shut = 1 - clamp(lid, 0, 1);
+  const gaze = sleeping ? 0 : -trackY * .3;
+  lids.forEach(l => {
+    l.upper.rotation.x = LID_U_OPEN + (LID_U_SHUT - LID_U_OPEN) * shut + gaze;
+    l.lower.rotation.x = LID_L_OPEN + (LID_L_SHUT - LID_L_OPEN) * shut + gaze * .35;
+  });
+
+  /* ear twitches */
+  if (t > earTwitchAt) { earTwitchT = 0; earTwitchAt = t + 4 + Math.random() * 7; }
+  if (earTwitchT >= 0) {
+    earTwitchT += dt * 10;
+    const k = Math.sin(Math.min(earTwitchT, Math.PI));
+    ears[1].rotation.z = ears[1].userData.baseRotZ + k * .22;
+    if (earTwitchT >= Math.PI) { earTwitchT = -1; ears[1].rotation.z = ears[1].userData.baseRotZ; }
+  }
+  if (sleeping) { ears[0].rotation.x = .25; ears[1].rotation.x = .25; }
+  else { ears[0].rotation.x = ears[1].rotation.x = 0; }
+
+  /* animated hats: the halo floats, the propeller spins (traverse — some
+     hats nest their parts in a centering sub-group) */
+  hatGroup.traverse(c => {
+    if (c.userData.spin) c.rotation.y += dt * 16;
+    if (c.userData.float) c.position.y = .3 + Math.sin(t * 1.6) * .035;
+  });
+
+  /* mouth: driven by the real audio envelope (lip-sync), indexed by wall
+     clock so it stays locked to the voice. While speaking we hide the little
+     smile and show the open mouth; its height follows the envelope. Falls back
+     to a gentle flap if no envelope arrived (QA ?state=speaking, ElevenLabs). */
+  const speakingNow = voiceState === 'speaking' || MOUTHTEST !== null;
+  mouthOpen.visible = speakingNow;
+  mouthGrp.visible = !speakingNow;
+  if (speakingNow) {
+    let level;
+    if (MOUTHTEST !== null) {
+      level = MOUTHTEST;
+    } else if (viseme.env) {
+      const idx = Math.floor((Date.now() - viseme.startClient) / viseme.frameMs);
+      level = (idx >= 0 && idx < viseme.env.length) ? viseme.env[idx] : 0;
+    } else {
+      level = .5 + Math.sin(t * 13) * .5;
+    }
+    mouthLevel += (level - mouthLevel) * Math.min(1, dt * 32);   // smooth to 60fps
+    mouthOpen.scale.set(1, .12 + mouthLevel * 1.15, 1);
+  }
+
+  /* tail: curled around the side on the ground, tip lazily swishing */
+  const sway = Math.sin(t * 1.4) * .12 + petPulse * Math.sin(t * 9) * .3;
+  for (let i = 0; i < TAIL_N; i++) {
+    const s = i / (TAIL_N - 1);
+    const p = tailCurve.getPoint(s);
+    tailSegs[i].position.set(
+      p.x + sway * s * s * .8,
+      p.y + Math.max(0, Math.sin(t * 1.4 + s * 2.5)) * .12 * s * s,
+      p.z + sway * s * .3);
+  }
+
+  /* LED pulses */
+  ledMats.forEach((m, i) => m.emissiveIntensity = 1.6 + Math.sin(t * 3 + i * .9) * 1.1);
+  pcbMats.forEach((m, i) => m.emissiveIntensity = 1.7 + Math.sin(t * 2.3 + i * 1.4) * .7);
+  const stateCol = col(STATE_GLOW[voiceState] || '#ff79c6');
+  coreMat.emissive.lerp(stateCol, dt * 2);
+  coreLight.color.lerp(stateCol, dt * 2);
+  coreMat.emissiveIntensity = 2 + Math.sin(t * (purring ? 9 : 3)) * .9;
+  core.scale.setScalar(1 + Math.sin(t * 3) * .12);
+
+  /* cyber leg: idle vs saber-raised (blade compensated to point skyward) */
+  const targetRot = saberOn ? -.95 : 0;
+  legC.rotation.x += (targetRot - legC.rotation.x) * dt * 5;
+  legC.rotation.z = -.1 + (saberOn ? Math.sin(t * 1.8) * .08 : 0);
+  saber.rotation.x = -.35 - legC.rotation.x;   // hilt stays upright in the paw
+  saber.rotation.z = saberOn ? .38 : 0;        // blade tilts outward, not across the face
+
+  /* hind FOOT ASSEMBLY: ankle flex, digit curl, hydraulic pistons */
+  updateFoot(t, dt, sleeping, purring, petPulse);
+
+  /* saber ignite/retract */
+  saberT += (saberOn ? dt * 4 : -dt * 5);
+  saberT = clamp(saberT, 0, 1);
+  saber.visible = saberT > .01;
+  bladeGrp.scale.y = saberT;
+  bladeGrp.visible = saberT > .02;
+  saberLight.intensity = saberT * (14 + Math.sin(t * 30) * 2);
+
+  /* smash sequence */
+  if (smashRock) {
+    smashPhase += dt;
+    smashRock.rotation.x += dt * 2; smashRock.rotation.y += dt * 3;
+    smashRock.position.x -= dt * 2.4;
+    smashRock.position.y -= dt * 1.6;
+    if (smashRock.position.x < 1.2) {   // saber swing connects
+      legC.rotation.z = -.9;
+      explodeRock();
+    }
+  }
+  for (let i = shards.length - 1; i >= 0; i--) {
+    const s = shards[i];
+    s.userData.vel.y -= dt * 9;
+    s.position.addScaledVector(s.userData.vel, dt);
+    s.rotation.x += s.userData.spin.x * dt;
+    s.rotation.y += s.userData.spin.y * dt;
+    if (s.position.y < .1) { s.position.y = .1; s.userData.vel.multiplyScalar(.4); s.userData.vel.y *= -.3; }
+    s.userData.life -= dt * .5;
+    s.material.opacity = clamp(s.userData.life, 0, 1);
+    if (s.userData.life <= 0) { scene.remove(s); shards.splice(i, 1); }
+  }
+  if (flashLight) {
+    flashLight.intensity *= (1 - dt * 6);
+    if (flashLight.intensity < .1) { scene.remove(flashLight); flashLight = null; }
+  }
+
+  /* hearts */
+  for (let i = hearts.length - 1; i >= 0; i--) {
+    const h = hearts[i];
+    h.position.y += h.userData.vy * dt;
+    h.position.x += Math.sin(t * 3 + i) * dt * .3;
+    h.userData.life -= dt * .55;
+    h.material.opacity = clamp(h.userData.life, 0, 1);
+    if (h.userData.life <= 0) { scene.remove(h); hearts.splice(i, 1); }
+  }
+  /* Zzz while asleep */
+  if (sleeping && t > zzzAt) {
+    zzzAt = t + 1.6;
+    const z = new THREE.Sprite(new THREE.SpriteMaterial({
+      map: zTex, transparent: true, depthWrite: false }));
+    z.position.set(.7, 2.6, .3);
+    z.scale.setScalar(.2);
+    z.userData.life = 1;
+    zzz.push(z); scene.add(z);
+  }
+  for (let i = zzz.length - 1; i >= 0; i--) {
+    const z = zzz[i];
+    z.position.y += dt * .45; z.position.x += dt * .2;
+    z.scale.setScalar(z.scale.x + dt * .12);
+    z.userData.life -= dt * .35;
+    z.material.opacity = clamp(z.userData.life, 0, 1);
+    if (z.userData.life <= 0) { scene.remove(z); zzz.splice(i, 1); }
+  }
+
+  /* sparkles twinkle */
+  sparkles.forEach(s => {
+    const tw = (Math.sin(t * 2 + s.userData.phase) + 1) / 2;
+    s.material.opacity = .15 + tw * .8;
+    s.scale.setScalar(.12 + tw * .22);
+  });
+
+  /* whole-cat idle bob (subtle — he sits on the ground now) */
+  cat.position.y = Math.sin(t * 1.1) * .02 + petPulse * .05;
+
+  controls.update();
+  renderer.render(scene, camera);
+}
+
+function resize() {
+  renderer.setSize(innerWidth, innerHeight, false);
+  camera.aspect = innerWidth / innerHeight;
+  camera.updateProjectionMatrix();
+}
+addEventListener('resize', resize);
+resize();
+animate();
+
+/* meow hello once things are running (needs a gesture for audio — skipped if blocked) */
+setTimeout(() => sound('meow'), 800);
+</script>
+</body>
+</html>

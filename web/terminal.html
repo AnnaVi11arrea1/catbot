@@ -1,0 +1,299 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Catbot Terminal</title>
+<link rel="icon" type="image/png" href="/icon-192.png">
+<style>
+  /* Theme lives in CSS variables so presets/custom colors swap instantly.
+     Deliberately purple/neon/black so this is never confused with Anna's
+     own shells. Overridden at runtime from /api/terminal/theme. */
+  :root {
+    --bg: #0a0512; --panel: #140a24; --fg: #e9d5ff;
+    --accent: #b26bff; --neon: #2affd5; --cmd: #2affd5; --warn: #ff7bd5;
+    --mono: 'Cascadia Code', 'JetBrains Mono', Consolas, 'Courier New', monospace;
+  }
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  html, body { height: 100%; }
+  body {
+    background:
+      radial-gradient(1200px 400px at 70% -10%, color-mix(in srgb, var(--accent) 16%, transparent), transparent),
+      var(--bg);
+    color: var(--fg); font-family: var(--mono); font-size: 13.5px;
+    display: flex; flex-direction: column; overflow: hidden;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  /* ---------- title bar (draggable in the Electron window) ---------- */
+  header {
+    -webkit-app-region: drag; user-select: none;
+    display: flex; align-items: center; gap: 10px; padding: 9px 14px;
+    background: linear-gradient(180deg, var(--panel), transparent);
+    border-bottom: 1px solid color-mix(in srgb, var(--accent) 35%, transparent);
+  }
+  header .logo { font-size: 16px; filter: drop-shadow(0 0 6px var(--neon)); }
+  header h1 { font-size: 13px; letter-spacing: .16em; color: var(--accent);
+              text-shadow: 0 0 12px color-mix(in srgb, var(--accent) 70%, transparent); }
+  header .cwd { font-size: 11px; color: color-mix(in srgb, var(--fg) 55%, transparent);
+                margin-left: 4px; }
+  header .spacer { flex: 1; }
+  .pill { -webkit-app-region: no-drag;
+          font-size: 10.5px; font-weight: 700; letter-spacing: .1em;
+          padding: 3px 10px; border-radius: 20px; }
+  .pill.open { background: color-mix(in srgb, var(--neon) 22%, transparent);
+               color: var(--neon); box-shadow: 0 0 12px color-mix(in srgb, var(--neon) 45%, transparent); }
+  .pill.closed { background: color-mix(in srgb, var(--warn) 20%, transparent); color: var(--warn); }
+  header button { -webkit-app-region: no-drag;
+    background: color-mix(in srgb, var(--accent) 16%, transparent); color: var(--fg);
+    border: 1px solid color-mix(in srgb, var(--accent) 45%, transparent);
+    border-radius: 8px; padding: 4px 10px; font: inherit; font-size: 11px;
+    cursor: pointer; }
+  header button:hover { border-color: var(--neon); }
+
+  /* ---------- pending-approval banner ---------- */
+  #pending {
+    display: none; align-items: center; gap: 12px; margin: 8px 12px 0;
+    padding: 10px 14px; border-radius: 12px;
+    background: color-mix(in srgb, var(--warn) 14%, var(--panel));
+    border: 1px solid var(--warn);
+    box-shadow: 0 0 18px color-mix(in srgb, var(--warn) 30%, transparent);
+  }
+  #pending.show { display: flex; }
+  #pending .txt { flex: 1; font-size: 12.5px; }
+  #pending .txt b { color: var(--warn); }
+  #pending code { color: var(--fg); background: rgba(0,0,0,.35);
+                  padding: 2px 6px; border-radius: 5px; }
+  #pending button { border: none; border-radius: 8px; padding: 6px 14px;
+                    font: inherit; font-weight: 700; cursor: pointer; }
+  #approve { background: var(--neon); color: #04120e; }
+  #deny { background: color-mix(in srgb, var(--warn) 30%, transparent); color: var(--fg); }
+
+  /* ---------- the feed ---------- */
+  #feed { flex: 1; overflow-y: auto; padding: 12px 14px 4px; }
+  #feed::-webkit-scrollbar { width: 9px; }
+  #feed::-webkit-scrollbar-thumb {
+    background: color-mix(in srgb, var(--accent) 40%, transparent); border-radius: 6px; }
+  .entry { margin-bottom: 12px; animation: rise .18s ease; }
+  @keyframes rise { from { opacity: 0; transform: translateY(4px); } }
+  .cmdline { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; }
+  .cmdline .prompt { color: var(--neon); font-weight: 700; }
+  .cmdline .cmd { color: var(--cmd); font-weight: 600; word-break: break-all; }
+  .badge { font-size: 9.5px; letter-spacing: .08em; text-transform: uppercase;
+           padding: 1px 7px; border-radius: 10px;
+           background: color-mix(in srgb, var(--accent) 22%, transparent);
+           color: color-mix(in srgb, var(--fg) 85%, var(--accent)); }
+  .badge.voice { background: color-mix(in srgb, var(--neon) 22%, transparent); color: var(--neon); }
+  .badge.manual { background: color-mix(in srgb, var(--fg) 14%, transparent); }
+  .time { margin-left: auto; font-size: 10px;
+          color: color-mix(in srgb, var(--fg) 40%, transparent); }
+  .output { white-space: pre-wrap; word-break: break-word; margin-top: 4px;
+            padding: 8px 11px; border-radius: 8px; background: rgba(0,0,0,.4);
+            border-left: 2px solid color-mix(in srgb, var(--accent) 50%, transparent);
+            color: color-mix(in srgb, var(--fg) 92%, transparent); font-size: 12.5px; }
+  .status { font-size: 10.5px; margin-top: 3px; }
+  .status.ok { color: var(--neon); } .status.error { color: var(--warn); }
+  .status.blocked, .status.denied { color: var(--warn); }
+  .status.pending { color: #ffd75e; }
+  .sysline { text-align: center; color: color-mix(in srgb, var(--fg) 45%, transparent);
+             font-size: 11px; margin: 10px 0; letter-spacing: .05em; }
+  .sysline b { color: var(--neon); }
+
+  /* ---------- input bar ---------- */
+  #bar { display: flex; align-items: center; gap: 8px; padding: 10px 14px;
+         border-top: 1px solid color-mix(in srgb, var(--accent) 30%, transparent);
+         background: var(--panel); }
+  #bar .prompt { color: var(--neon); font-weight: 700; }
+  #cmd { flex: 1; background: transparent; border: none; color: var(--fg);
+         font: inherit; font-size: 13.5px; outline: none; }
+  #cmd::placeholder { color: color-mix(in srgb, var(--fg) 35%, transparent); }
+  #bar.disabled { opacity: .5; }
+  #bar.disabled #cmd { pointer-events: none; }
+  #run { background: var(--neon); color: #04120e; border: none; border-radius: 8px;
+         padding: 6px 16px; font: inherit; font-weight: 700; cursor: pointer; }
+
+  /* ---------- theme drawer ---------- */
+  #themes { -webkit-app-region: no-drag;
+    position: absolute; top: 44px; right: 12px; z-index: 20; width: 250px;
+    background: var(--panel); border: 1px solid color-mix(in srgb, var(--accent) 45%, transparent);
+    border-radius: 12px; padding: 12px; display: none; }
+  #themes.show { display: block; }
+  #themes h3 { font-size: 11px; letter-spacing: .1em; color: var(--accent); margin-bottom: 8px; }
+  .preset { display: flex; align-items: center; gap: 8px; padding: 6px;
+            border-radius: 8px; cursor: pointer; }
+  .preset:hover { background: rgba(255,255,255,.05); }
+  .sw { width: 14px; height: 14px; border-radius: 4px; box-shadow: 0 0 6px currentColor; }
+  .customgrid { display: grid; grid-template-columns: 1fr 1fr; gap: 4px 8px;
+                margin-top: 8px; font-size: 10.5px; }
+  .customgrid label { display: flex; align-items: center; justify-content: space-between; }
+  .customgrid input { width: 34px; height: 20px; border: none; background: none; padding: 0; }
+</style>
+</head>
+<body>
+<header>
+  <span class="logo">🐾</span>
+  <h1>CATBOT TERMINAL</h1>
+  <span class="cwd" id="cwd"></span>
+  <span class="spacer"></span>
+  <span class="pill closed" id="state">CLOSED</span>
+  <button id="themeBtn">🎨 theme</button>
+  <button id="closeBtn" title="Hide this window (the terminal stays open)">✕</button>
+</header>
+
+<div id="themes">
+  <h3>PRESETS</h3>
+  <div id="presetList"></div>
+  <h3 style="margin-top:10px">CUSTOM</h3>
+  <div class="customgrid" id="customGrid"></div>
+</div>
+
+<div id="pending">
+  <div class="txt"><b>⚠ Needs your OK</b> — administrative change:
+    <code id="pendingCmd"></code></div>
+  <button id="approve">Approve</button>
+  <button id="deny">Skip</button>
+</div>
+
+<div id="feed"></div>
+
+<div id="bar">
+  <span class="prompt">❯</span>
+  <input id="cmd" placeholder="type a command… (Catbot can run these by voice too)" autocomplete="off">
+  <button id="run">run</button>
+</div>
+
+<script>
+const $ = id => document.getElementById(id);
+const API = '';                       // same origin (server or its HTTP twin)
+let lastSeq = 0, isOpen = false;
+
+/* ---------------- theme ---------------- */
+const PRESETS = {
+  'Purple Neon': { bg:'#0a0512', panel:'#140a24', fg:'#e9d5ff', accent:'#b26bff', neon:'#2affd5', cmd:'#2affd5', warn:'#ff7bd5' },
+  'Matrix Neon': { bg:'#00110a', panel:'#04220f', fg:'#b9ffcf', accent:'#39ff14', neon:'#39ff14', cmd:'#39ff14', warn:'#ffcf39' },
+  'Cyber Blue':  { bg:'#000f1a', panel:'#001d33', fg:'#cdefff', accent:'#22aaff', neon:'#2affff', cmd:'#2affff', warn:'#ff7b7b' },
+  'Hot Magenta': { bg:'#12000a', panel:'#240017', fg:'#ffd5ec', accent:'#ff2fd6', neon:'#ff2fd6', cmd:'#ff8adf', warn:'#ffd75e' },
+};
+const KEYS = ['bg','panel','fg','accent','neon','cmd','warn'];
+let theme = { name:'Purple Neon', ...PRESETS['Purple Neon'] };
+
+function applyTheme(t) {
+  theme = { ...theme, ...t };
+  KEYS.forEach(k => { if (theme[k]) document.documentElement.style.setProperty('--' + k, theme[k]); });
+  KEYS.forEach(k => { const el = $('c_' + k); if (el) el.value = theme[k]; });
+}
+function saveTheme() {
+  fetch(API + '/api/terminal/theme', { method:'POST',
+    headers:{'Content-Type':'application/json'}, body: JSON.stringify(theme) }).catch(()=>{});
+  try { localStorage.setItem('catbotTermTheme', JSON.stringify(theme)); } catch(e){}
+}
+function buildThemeUI() {
+  $('presetList').innerHTML = '';
+  Object.entries(PRESETS).forEach(([name, p]) => {
+    const row = document.createElement('div');
+    row.className = 'preset';
+    row.innerHTML = `<span class="sw" style="background:${p.neon};color:${p.neon}"></span>
+                     <span class="sw" style="background:${p.accent};color:${p.accent}"></span>
+                     <span style="margin-left:4px">${name}</span>`;
+    row.onclick = () => { applyTheme({ name, ...p }); saveTheme(); };
+    $('presetList').appendChild(row);
+  });
+  const labels = { bg:'Background', panel:'Panel', fg:'Text', accent:'Accent', neon:'Neon', cmd:'Command', warn:'Warn' };
+  $('customGrid').innerHTML = '';
+  KEYS.forEach(k => {
+    const l = document.createElement('label');
+    l.innerHTML = `${labels[k]} <input type="color" id="c_${k}" value="${theme[k]}">`;
+    l.querySelector('input').oninput = e => { theme.name = 'Custom'; applyTheme({ [k]: e.target.value }); saveTheme(); };
+    $('customGrid').appendChild(l);
+  });
+}
+$('themeBtn').onclick = () => $('themes').classList.toggle('show');
+// hides the window (the terminal gate itself stays open — reopen from the
+// pet's tray "Catbot terminal"). In a browser tab this just closes the tab.
+$('closeBtn').onclick = () => window.close();
+
+/* ---------------- feed rendering ---------------- */
+function esc(s){ return (s||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;'); }
+function addEntry(e) {
+  const feed = $('feed');
+  const div = document.createElement('div');
+  if (['opened','closed','system'].includes(e.status)) {
+    div.className = 'sysline';
+    div.innerHTML = e.status === 'opened' ? `<b>▚ ${esc(e.output)} ▚</b>`
+                  : e.status === 'closed' ? `— ${esc(e.output)} —`
+                  : esc(e.output);
+  } else {
+    div.className = 'entry';
+    const src = e.source.replace('+approved','');
+    const badge = `<span class="badge ${src}">${src}${e.source.includes('approved')?' ✓':''}</span>`;
+    let html = `<div class="cmdline"><span class="prompt">❯</span>
+      <span class="cmd">${esc(e.cmd)}</span>${badge}<span class="time">${e.ts}</span></div>`;
+    if (e.status === 'ok' || e.status === 'error')
+      html += `<div class="output">${esc(e.output)}</div>
+               <div class="status ${e.status}">exit ${e.exit}</div>`;
+    else if (e.status === 'blocked')
+      html += `<div class="status blocked">⛔ blocked — ${esc(e.output)}</div>`;
+    else if (e.status === 'pending')
+      html += `<div class="status pending">⏳ ${esc(e.output)}</div>`;
+    else if (e.status === 'denied')
+      html += `<div class="status denied">✋ ${esc(e.output)}</div>`;
+    div.innerHTML = html;
+  }
+  feed.appendChild(div);
+  feed.scrollTop = feed.scrollHeight;
+}
+
+/* ---------------- state + polling ---------------- */
+function paintState(open) {
+  isOpen = open;
+  $('state').textContent = open ? 'OPEN' : 'CLOSED';
+  $('state').className = 'pill ' + (open ? 'open' : 'closed');
+  $('bar').classList.toggle('disabled', !open);
+  $('cmd').placeholder = open ? 'type a command… (Catbot can run these by voice too)'
+                             : 'closed — say "catbot open terminal" to grant access';
+}
+function paintPending(p) {
+  const el = $('pending');
+  if (p) { $('pendingCmd').textContent = p.cmd; el.classList.add('show'); }
+  else el.classList.remove('show');
+}
+async function poll() {
+  try {
+    const r = await fetch(`${API}/api/terminal/feed?since=${lastSeq}`, { cache:'no-store' });
+    const d = await r.json();
+    paintState(d.open);
+    paintPending(d.pending);
+    $('cwd').textContent = d.cwd || '';
+    (d.entries || []).forEach(e => { addEntry(e); lastSeq = Math.max(lastSeq, e.seq); });
+  } catch (e) { /* server restarting — keep trying */ }
+}
+
+/* ---------------- actions ---------------- */
+async function runCmd() {
+  const inp = $('cmd'); const cmd = inp.value.trim();
+  if (!cmd) return;
+  inp.value = '';
+  await fetch(API + '/api/terminal/run', { method:'POST',
+    headers:{'Content-Type':'application/json'}, body: JSON.stringify({ command: cmd }) }).catch(()=>{});
+  poll();
+}
+$('run').onclick = runCmd;
+$('cmd').addEventListener('keydown', e => { if (e.key === 'Enter') runCmd(); });
+$('approve').onclick = async () => { await fetch(API+'/api/terminal/approve',{method:'POST'}); poll(); };
+$('deny').onclick = async () => { await fetch(API+'/api/terminal/deny',{method:'POST'}); poll(); };
+
+/* ---------------- boot ---------------- */
+(async function boot() {
+  try {                                   // server theme wins; fall back to local
+    const t = await (await fetch(API + '/api/terminal/theme')).json();
+    applyTheme(t);
+  } catch (e) {
+    try { applyTheme(JSON.parse(localStorage.getItem('catbotTermTheme'))); } catch(_) {}
+  }
+  buildThemeUI();
+  poll();
+  setInterval(poll, 1200);
+})();
+</script>
+</body>
+</html>

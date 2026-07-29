@@ -1,0 +1,50 @@
+# ============ Secrets & credentials ============
+# Real API keys live in .env. Only .env.example is published.
+.env
+.env.*
+!.env.example
+
+# TLS keypair for the local HTTPS server (regenerate per machine)
+certs/
+*.key
+*.pem
+*.crt
+*.pfx
+*.p12
+
+# ============ Private local state ============
+# Electron/WebView browser profile: cookies, saved logins, history, tokens
+.pet3d_profile/
+
+# Logs — pet.log holds transcripts of spoken conversation,
+# terminal_audit.log holds every shell command Catbot has run
+*.log
+
+# Devices seen on the home network (names, IPs, MAC addresses)
+catbot_net_known.json
+
+# Pages Catbot generates at runtime
+web/published/
+
+# ============ Large binaries (not distributable via git) ============
+# Vosk ear models, Kokoro TTS weights — several GB; downloaded separately
+models/
+
+# ============ Dependencies & build output ============
+venv/
+.venv/
+env/
+node_modules/
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+
+# ============ Editor / OS cruft ============
+.vscode/
+.idea/
+*.swp
+Thumbs.db
+desktop.ini
+.DS_Store

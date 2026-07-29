@@ -1,0 +1,231 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Catbot Monitor</title>
+<style>
+  :root{
+    --bg:#0b1020; --panel:#141b2e; --panel2:#1b2440; --ink:#e7ecf7;
+    --muted:#93a0bd; --line:#27324f;
+    --good:#39d98a; --warn:#ffcc66; --bad:#ff6b6b; --info:#5aa9ff; --cat:#b083ff;
+  }
+  *{box-sizing:border-box;margin:0;padding:0}
+  body{background:var(--bg);color:var(--ink);
+    font-family:"Segoe UI",system-ui,Arial,sans-serif;font-size:16px;padding:20px}
+  h1{font-size:1.6em;display:flex;align-items:center;gap:10px}
+  h2{font-size:1.05em;color:var(--muted);text-transform:uppercase;
+    letter-spacing:1px;margin:26px 0 10px}
+  .top{display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px}
+  .conn{font-weight:600;padding:6px 12px;border-radius:20px;border:1px solid var(--line)}
+  .conn.ok{color:var(--good);border-color:var(--good)}
+  .conn.down{color:var(--bad);border-color:var(--bad)}
+  .tiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:12px;margin-top:14px}
+  .tile{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:14px 16px}
+  .tile .label{color:var(--muted);font-size:.85em;text-transform:uppercase;letter-spacing:.5px}
+  .tile .val{font-size:1.7em;font-weight:700;margin-top:4px}
+  .row{display:flex;flex-wrap:wrap;gap:10px}
+  .chip{background:var(--panel2);border:1px solid var(--line);border-radius:10px;
+    padding:8px 12px;font-size:.95em;display:flex;align-items:center;gap:8px}
+  .dot{width:10px;height:10px;border-radius:50%;flex:none}
+  .b-good{background:var(--good)} .b-warn{background:var(--warn)}
+  .b-bad{background:var(--bad)} .b-info{background:var(--info)} .b-idle{background:var(--muted)}
+  table{width:100%;border-collapse:collapse;margin-top:8px;background:var(--panel);
+    border:1px solid var(--line);border-radius:12px;overflow:hidden}
+  th,td{text-align:left;padding:10px 12px;border-bottom:1px solid var(--line);font-size:.95em;vertical-align:top}
+  th{color:var(--muted);text-transform:uppercase;font-size:.8em;letter-spacing:.5px}
+  tr:last-child td{border-bottom:none}
+  .badge{display:inline-block;padding:3px 10px;border-radius:20px;font-size:.8em;font-weight:700}
+  .badge.running{background:rgba(255,204,102,.15);color:var(--warn)}
+  .badge.done{background:rgba(57,217,138,.15);color:var(--good)}
+  .badge.failed{background:rgba(255,107,107,.15);color:var(--bad)}
+  .badge.risk-LOW{background:rgba(90,169,255,.15);color:var(--info)}
+  .badge.risk-MEDIUM{background:rgba(255,204,102,.15);color:var(--warn)}
+  .badge.risk-HIGH{background:rgba(255,107,107,.15);color:var(--bad)}
+  .badge.risk-CRITICAL{background:rgba(255,107,107,.25);color:var(--bad)}
+  .btn{background:var(--panel2);color:var(--ink);border:1px solid var(--line);
+    border-radius:8px;padding:5px 12px;font-size:.8em;font-family:inherit;
+    cursor:pointer;text-transform:none;letter-spacing:0}
+  .btn:hover:not(:disabled){border-color:var(--cat);color:var(--cat)}
+  .btn:disabled{opacity:.5;cursor:default}
+  .mono{font-family:"Cascadia Code",Consolas,monospace;color:var(--muted);font-size:.9em}
+  .err{color:var(--bad);font-family:"Cascadia Code",Consolas,monospace;font-size:.88em;white-space:pre-wrap}
+  .empty{color:var(--muted);padding:14px;font-style:italic}
+  a{color:var(--info)}
+  .muted{color:var(--muted)}
+</style>
+</head>
+<body>
+  <div class="top">
+    <h1>🐱🛰️ Catbot Monitor</h1>
+    <span id="conn" class="conn down">connecting…</span>
+  </div>
+
+  <div class="tiles" id="tiles"></div>
+
+  <h2>Providers</h2>
+  <div class="row" id="providers"></div>
+
+  <h2>Subagents <span class="muted" id="agentcount"></span></h2>
+  <div id="agents"></div>
+
+  <h2>Live watch</h2>
+  <div id="livewatch"></div>
+
+  <h2>Network <button id="netscan" class="btn">Scan now</button></h2>
+  <div id="netwatch"></div>
+  <div id="netresult"></div>
+
+<script>
+const $ = id => document.getElementById(id);
+
+function fmtUptime(s){
+  if(s==null) return "—";
+  const h=Math.floor(s/3600), m=Math.floor(s%3600/60), sec=s%60;
+  return h? `${h}h ${m}m` : m? `${m}m ${sec}s` : `${sec}s`;
+}
+function petClass(state){
+  return ({speaking:"b-info",thinking:"b-warn",engaged:"b-good",
+           asleep:"b-idle",off:"b-idle",error:"b-bad"})[state] || "b-idle";
+}
+function esc(s){return (s??"").toString().replace(/[&<>]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;"}[c]));}
+
+async function tick(){
+  let d;
+  try{
+    const r = await fetch("/api/monitor",{cache:"no-store"});
+    d = await r.json();
+    $("conn").className="conn ok"; $("conn").textContent="● live";
+  }catch(e){
+    $("conn").className="conn down"; $("conn").textContent="● server unreachable";
+    return;
+  }
+
+  // stat tiles
+  const pet = d.pet||{};
+  $("tiles").innerHTML = [
+    ["Uptime", fmtUptime(d.uptime_sec)],
+    ["Pet", `<span class="dot ${petClass(pet.state)}"></span>${esc(pet.state)}`],
+    ["Subagents running", d.agents_running],
+    ["Async tasks", d.active_coroutines ?? "—"],
+    ["Live-watch checked", (d.live_watch&&d.live_watch.last_check)||"—"],
+    ["Pending alerts", (d.notifications_pending||[]).length],
+  ].map(([l,v])=>`<div class="tile"><div class="label">${l}</div><div class="val">${v}</div></div>`).join("");
+
+  // providers
+  $("providers").innerHTML = Object.entries(d.providers||{}).map(([n,p])=>{
+    const cls = p.available? "b-good":"b-idle";
+    const txt = p.available? esc(p.default_model): "unavailable";
+    return `<div class="chip"><span class="dot ${cls}"></span><b>${esc(n)}</b> <span class="muted">${txt}</span></div>`;
+  }).join("") || '<div class="empty">no providers</div>';
+
+  // subagents
+  const ags = d.agents||[];
+  $("agentcount").textContent = ags.length? `(${ags.length})`:"";
+  $("agents").innerHTML = ags.length ? `<table>
+    <tr><th>#</th><th>Status</th><th>Task</th><th>Brain</th><th>Elapsed</th><th>Result</th></tr>
+    ${ags.map(a=>`<tr>
+      <td class="mono">${a.id}</td>
+      <td><span class="badge ${a.status}">${a.status}</span></td>
+      <td>${esc(a.task)}</td>
+      <td class="mono">${esc(a.provider)||"—"}${a.model?":"+esc(a.model):""}</td>
+      <td class="mono">${a.elapsed!=null? a.elapsed+"s":"—"}</td>
+      <td>${a.error? `<span class="err">${esc(a.error)}</span>`
+            : esc(a.summary)||'<span class="muted">…working</span>'}
+          ${(a.published||[]).map(p=>` <a href="${p.url||"#"}">${esc(p.name)}</a>`).join("")}</td>
+    </tr>`).join("")}
+  </table>` : '<div class="empty">No subagents dispatched yet. Say "have someone do X".</div>';
+
+  // live watch
+  const lw = d.live_watch||{};
+  const res = lw.results||{};
+  const chans = lw.channels||[];
+  $("livewatch").innerHTML = chans.length ? `
+    <div class="muted" style="margin-bottom:8px">Every ${lw.poll_min} min · last sweep ${lw.last_check||"—"} · ${lw.announced||0} announced</div>
+    <table><tr><th>Channel</th><th>Status</th><th>Last check</th><th>Detail</th></tr>
+    ${chans.map(c=>{
+      const r=res[c]||{};
+      let dot="b-idle",label="not checked yet";
+      if(r.error){dot="b-bad";label="error";}
+      else if(r.live===true){dot="b-good";label="LIVE";}
+      else if(r.live===false){dot="b-idle";label="offline";}
+      return `<tr><td class="mono">${esc(c)}</td>
+        <td><span class="dot ${dot}"></span>${label}</td>
+        <td class="mono">${r.checked||"—"}</td>
+        <td>${r.error? `<span class="err">${esc(r.error)}</span>`: esc(r.title)||'<span class="muted">—</span>'}</td></tr>`;
+    }).join("")}</table>` : '<div class="empty">Live watch off (set CATBOT_YT_CHANNELS in .env).</div>';
+
+  // network watch
+  const nw = d.net_watch||{};
+  const bits = [];
+  if(nw.enabled){
+    bits.push(`<div class="muted" style="margin-bottom:8px">
+      Sweeping every ${nw.poll_min} min · last sweep ${nw.last_check||"—"} ·
+      ${nw.known_count||0} devices known · ${nw.announced||0} announced</div>`);
+  } else {
+    bits.push('<div class="empty">Network watch off — set CATBOT_NET_WATCH_MIN in .env to be told when a new device joins. Scan now still works.</div>');
+  }
+  if(nw.last_error) bits.push(`<div class="err">${esc(nw.last_error)}</div>`);
+  if(nw.device_count!=null){
+    bits.push(`<div class="row" style="margin-bottom:8px">
+      <div class="chip"><b>${nw.device_count}</b> <span class="muted">devices</span></div>
+      <div class="chip"><b>${nw.risky_count??0}</b> <span class="muted">with findings</span></div>
+      <div class="chip"><span class="muted">worst</span> <b>${esc(nw.worst_risk||"none")}</b></div>
+    </div>`);
+  }
+  const recent = nw.recent||[];
+  if(recent.length){
+    bits.push(`<table><tr><th>Seen</th><th>IP</th><th>MAC</th><th>Type</th><th>Risk</th></tr>
+      ${recent.map(n=>`<tr><td class="mono">${esc(n.ts)}</td>
+        <td class="mono">${esc(n.ip)}</td><td class="mono">${esc(n.mac)||"—"}</td>
+        <td>${esc(n.type)||"Unknown device"}</td>
+        <td>${n.risk? `<span class="badge risk-${esc(n.risk)}">${esc(n.risk)}</span>`:"—"}</td>
+      </tr>`).join("")}</table>`);
+  } else if(nw.enabled){
+    bits.push('<div class="empty">No new devices since the baseline sweep.</div>');
+  }
+  $("netwatch").innerHTML = bits.join("");
+}
+
+// Scan now — runs a real scan (~30s), rendered into its own box so the 2s
+// refresh above never wipes the result out from under you.
+$("netscan").onclick = async () => {
+  const btn = $("netscan");
+  btn.disabled = true; btn.textContent = "scanning… (~30s)";
+  $("netresult").innerHTML = '<div class="empty">Sweeping the network…</div>';
+  try{
+    const r = await fetch("/api/net",{method:"POST",
+      headers:{"Content-Type":"application/json"},
+      body:JSON.stringify({command:"risks"})});
+    const d = await r.json();
+    if(d.error){ $("netresult").innerHTML = `<div class="err">${esc(d.error)}</div>`; }
+    else{
+      const rows = d.deviceRisks||[];
+      $("netresult").innerHTML = `
+        <div class="muted" style="margin:10px 0 8px">
+          ${d.deviceCount} devices · ${d.riskyDeviceCount} with findings ·
+          worst ${esc(d.worstRisk)} ·
+          ${d.fromCache? `cached ${d.cacheAgeSeconds}s ago`: "fresh scan"}</div>
+        ${(d.summaryRisks||[]).map(s=>`<div class="chip" style="margin-bottom:6px">
+          <span class="badge risk-${esc(s.level)}">${esc(s.level)}</span>
+          <b>${esc(s.title)}</b> <span class="muted">${esc(s.detail)}</span></div>`).join("")}
+        ${rows.length? `<table><tr><th>Device</th><th>IP</th><th>Type</th><th>Worst</th><th>Findings</th></tr>
+          ${rows.map(x=>`<tr>
+            <td>${esc(x.name)}</td><td class="mono">${esc(x.ip)}</td>
+            <td>${esc(x.type)}</td>
+            <td><span class="badge risk-${esc(x.highestRisk)}">${esc(x.highestRisk)}</span></td>
+            <td>${(x.risks||[]).map(f=>esc(f.title)).join(", ")}</td>
+          </tr>`).join("")}</table>`
+          : '<div class="empty">Nothing flagged.</div>'}`;
+    }
+  }catch(e){
+    $("netresult").innerHTML = `<div class="err">scan failed: ${esc(e.message)}</div>`;
+  }
+  btn.disabled = false; btn.textContent = "Scan now";
+};
+
+tick();
+setInterval(tick, 2000);
+</script>
+</body>
+</html>

@@ -1,0 +1,10 @@
+fastapi
+uvicorn
+httpx
+python-dotenv
+sounddevice
+vosk
+kokoro-onnx
+pystray
+pillow
+pywebview

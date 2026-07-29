@@ -1,0 +1,197 @@
+/*
+ * Catbot 3D desktop pet — transparent Electron shell.
+ *
+ * Loads web/catbot3d.html (served by the catbot server's HTTP twin) in a
+ * frameless, fully transparent, always-on-top window, so the Cyber-Feline
+ * Unit floats directly on the desktop — no panel, no background.
+ *
+ *   Drag the cat     move him around (handled in preload via IPC)
+ *   Click            pet him
+ *   Double-click     lightsaber
+ *   Status pill      open the Catbot chat
+ *   Tray icon        chat / show-hide / quit
+ *
+ * The voice engine lives in Python (catbot_ears.py) — this window just
+ * renders him and polls the server for state, same as the browser version.
+ */
+const { app, BrowserWindow, Tray, Menu, ipcMain, shell } = require('electron');
+const path = require('path');
+const { execFileSync } = require('child_process');
+
+const STOP_SCRIPT = path.join(__dirname, '..', 'stop_catbot.ps1');
+
+const PORT = process.env.CATBOT_PORT || '8800';
+const HTTP_PORT = process.env.CATBOT_HTTP_PORT || String(Number(PORT) + 1);
+const CHAT_URL = `https://localhost:${PORT}`;
+const PET_URL = `http://127.0.0.1:${HTTP_PORT}/catbot3d.html?pet=1&clear=1`;
+const TERM_URL = `http://127.0.0.1:${HTTP_PORT}/terminal`;
+// no server? load from disk — cat renders with default colors, no state
+const LOCAL_PAGE = path.join(__dirname, '..', 'web', 'catbot3d.html');
+const ICON = path.join(__dirname, '..', 'catbot_tray.png');
+const W = 380, H = 440;
+
+let win = null;
+let tray = null;
+let termWin = null;    // Catbot's own dedicated terminal window
+
+const gotLock = app.requestSingleInstanceLock();
+if (!gotLock) app.quit();
+
+async function serverUp() {
+  try {
+    const res = await fetch(`http://127.0.0.1:${HTTP_PORT}/api/look`,
+                            { signal: AbortSignal.timeout(1500) });
+    return res.ok;
+  } catch { return false; }
+}
+
+async function createWindow() {
+  const { screen } = require('electron');
+  const area = screen.getPrimaryDisplay().workArea;
+
+  win = new BrowserWindow({
+    width: W, height: H,
+    x: area.x + area.width - W - 40, y: area.y + 40,
+    // NOTE: resizable:false at construction breaks sizing of transparent
+    // windows on Windows (window blows up to screen size) — lock it after.
+    transparent: true, frame: false,
+    alwaysOnTop: true, hasShadow: false, skipTaskbar: true,
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.js'),
+      contextIsolation: true,
+      backgroundThrottling: false,
+    },
+  });
+  win.setAlwaysOnTop(true, 'screen-saver');   // float above most windows
+  win.setBounds({ x: area.x + area.width - W - 40, y: area.y + 40,
+                  width: W, height: H });
+  win.setResizable(false);
+
+  if (await serverUp()) {
+    win.loadURL(PET_URL);
+  } else {
+    win.loadFile(LOCAL_PAGE, { query: { pet: '1', clear: '1' } });
+  }
+
+  /* right-click menu — the classic pet had one, so this one does too.
+     Pet/saber/smash call into the page via window.catbotActions
+     (defined at the bottom of web/catbot3d.html). */
+  const act = (name) =>
+    win.webContents.executeJavaScript(`window.catbotActions?.${name}?.()`)
+       .catch(() => {});
+  win.webContents.on('context-menu', () => {
+    Menu.buildFromTemplate([
+      { label: '💬 Open Catbot chat', click: () => shell.openExternal(CHAT_URL) },
+      { type: 'separator' },
+      { label: '🐾 Pet him', click: () => act('pet') },
+      { label: '⚔️ Lightsaber', click: () => act('saber') },
+      { label: '💥 Smash a rock', click: () => act('smash') },
+      { type: 'separator' },
+      { label: '🎨 Customize Catbot (look + voice)', click: () => act('customize') },
+      { label: '🖥 Catbot terminal (say "open a catbot terminal")',
+        click: () => shell.openExternal(CHAT_URL + '/#terminal') },
+      { type: 'separator' },
+      { label: '🫥 Hide pet (tray icon brings him back)', click: () => win.hide() },
+      { label: '↻ Reload the cat', click: () => win.reload() },
+      { type: 'separator' },
+      { label: '✖ Quit Catbot (stops everything)', click: quitEverything },
+    ]).popup({ window: win });
+  });
+}
+
+/* ---- IPC from the preload: drag + open chat ---- */
+ipcMain.on('pet-drag', (_e, dx, dy) => {
+  if (!win) return;
+  // always re-assert the fixed size: on scaled displays, bare setPosition
+  // round-trips the size through DIP conversion and the window slowly
+  // inflates with every move event
+  const b = win.getBounds();
+  win.setBounds({ x: Math.round(b.x + dx), y: Math.round(b.y + dy),
+                  width: W, height: H });
+});
+ipcMain.on('open-chat', () => shell.openExternal(CHAT_URL));
+
+/* ---- Catbot's dedicated terminal window ----
+   Its own frameless, always-on-top, resizable window (NOT the pet, NOT one of
+   Anna's shells) that shows terminal.html. Opened/closed automatically in step
+   with the server's terminal gate — a poll watches /api/terminal and mirrors
+   its open/closed state here, so "catbot open terminal" (by voice or chat)
+   makes this window appear, and closing the gate hides it. */
+function openTerminalWindow() {
+  if (termWin && !termWin.isDestroyed()) { termWin.show(); termWin.focus(); return; }
+  const { screen } = require('electron');
+  const area = screen.getPrimaryDisplay().workArea;
+  termWin = new BrowserWindow({
+    width: 620, height: 460,
+    x: area.x + 60, y: area.y + area.height - 500,
+    frame: false, resizable: true, alwaysOnTop: true, skipTaskbar: false,
+    backgroundColor: '#0a0512', title: 'Catbot Terminal',
+    webPreferences: { contextIsolation: true },
+  });
+  termWin.setAlwaysOnTop(true, 'floating');
+  termWin.loadURL(TERM_URL);
+  termWin.on('closed', () => { termWin = null; });
+}
+function closeTerminalWindow() {
+  if (termWin && !termWin.isDestroyed()) termWin.close();
+  termWin = null;
+}
+let lastTermOpen = false;
+async function watchTerminalGate() {
+  try {
+    const r = await fetch(`http://127.0.0.1:${HTTP_PORT}/api/terminal`,
+                          { signal: AbortSignal.timeout(2000) });
+    const d = await r.json();
+    if (d.open && !lastTermOpen) openTerminalWindow();
+    else if (!d.open && lastTermOpen) closeTerminalWindow();
+    lastTermOpen = d.open;
+  } catch (e) { /* server down — leave the window as-is */ }
+}
+ipcMain.on('open-terminal', openTerminalWindow);
+
+/* Quitting Catbot must take the whole stack down with it — the server and
+   the voice ears run as separate processes, so just closing this window
+   would leave them orphaned (a headless mic still listening). We kill them
+   SYNCHRONOUSLY here, while this process is still alive, then exit ourselves.
+   (A detached child spawned at quit time gets killed with our job object
+   before it can finish — so we can't rely on one.) The teardown runs with
+   -SkipElectron so it doesn't try to kill us mid-call; app.exit() closes us. */
+let tearingDown = false;
+function quitEverything() {
+  if (tearingDown) return;
+  tearingDown = true;
+  if (win) { try { win.hide(); } catch (e) {} }   // vanish immediately
+  try {
+    execFileSync('powershell.exe',
+      ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', STOP_SCRIPT,
+       '-SkipElectron'],
+      { timeout: 15000, stdio: 'ignore', windowsHide: true });
+  } catch (e) { /* server/ears may already be gone — quit regardless */ }
+  app.exit(0);
+}
+
+function createTray() {
+  try {
+    tray = new Tray(ICON);
+    tray.setToolTip('Catbot 3D — click to chat');
+    const menu = Menu.buildFromTemplate([
+      { label: '💬 Open Catbot chat', click: () => shell.openExternal(CHAT_URL) },
+      { label: '🐱 Show / hide pet',
+        click: () => win && (win.isVisible() ? win.hide() : win.show()) },
+      { label: '🖥 Catbot terminal', click: openTerminalWindow },
+      { type: 'separator' },
+      { label: '✖ Quit Catbot (stops everything)', click: quitEverything },
+    ]);
+    tray.setContextMenu(menu);
+    tray.on('click', () => shell.openExternal(CHAT_URL));
+  } catch (e) { /* tray icon missing — pet still works */ }
+}
+
+app.whenReady().then(async () => {
+  await createWindow();
+  createTray();
+  watchTerminalGate();
+  setInterval(watchTerminalGate, 2500);   // mirror the server's terminal gate
+});
+// closing the pet window also tears down the whole stack (no headless orphan)
+app.on('window-all-closed', quitEverything);

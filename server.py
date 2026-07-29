@@ -1,0 +1,1523 @@
+"""
+Catbot Server — voice-chat harness across Ollama / Anthropic / OpenAI / Gemini.
+
+Run:  venv\\Scripts\\python.exe server.py
+Then open http://localhost:8800 (or http://<pc-ip>:8800 from phone/MacBook).
+
+Endpoints:
+    GET  /api/status            providers, models, skills, obsidian state
+    POST /api/chat              {message, provider, model, history, skills[]}
+    POST /api/council           {prompt, judge} -> all models answer + analysis
+    GET  /api/memory            current shared memory markdown
+    POST /api/memory            {fact} -> append to shared memory
+"""
+import os
+import re
+import json
+import time
+import asyncio
+import logging
+import subprocess
+import threading
+from pathlib import Path
+from datetime import datetime
+
+from dotenv import load_dotenv
+
+load_dotenv()
+
+from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
+
+import httpx
+
+from providers import build_providers
+from obsidian_store import ObsidianStore
+from youtube_watch import parse_channels, check_live
+import netmap
+
+logging.basicConfig(level=logging.INFO,
+                    format="%(asctime)s %(name)s %(levelname)s %(message)s")
+logger = logging.getLogger("catbot")
+
+ROOT = Path(__file__).parent
+WEB = ROOT / "web"
+SKILLS_DIR = ROOT / "skills"
+PUBLISH_WEB = WEB / "published"
+PUBLISH_WEB.mkdir(exist_ok=True)
+
+app = FastAPI(title="Catbot")
+# the 3D desktop pet runs in its own webview origin — let it reach the API
+app.add_middleware(CORSMiddleware, allow_origins=["*"],
+                   allow_methods=["*"], allow_headers=["*"])
+providers = build_providers()
+store = ObsidianStore()
+
+LOOK_FILE = ROOT / "catbot_look.json"
+# acc / acc_color are 3D-era additions (neon accessories); the classic 2D
+# editor doesn't know them, but both editors share this file peacefully —
+# each only writes the keys it knows plus whatever was already saved.
+DEFAULT_LOOK = {"fur": "#b8bfd8", "eye": "#3fdc84", "width": 1.0, "height": 1.0,
+                "ear": 1.0, "ear_width": 1.0, "pupil": 1.0, "hat": "none",
+                "acc": "none", "acc_color": "#2affd5"}
+
+# voice selection is persisted here; catbot_ears.py polls GET /api/voice and
+# applies changes to the live engine (the pet's old right-click voice menu
+# died with the tkinter pet — this is its server-mediated replacement)
+VOICE_FILE = ROOT / "catbot_voice_choice.json"
+
+# ======================================================================
+#  Catbot Terminal — gated shell access
+# ----------------------------------------------------------------------
+#  Catbot can run terminal commands, but ONLY while a "Catbot terminal" is
+#  open — an explicit, revocable permission Anna grants by saying/typing
+#  "open a catbot terminal". Design guarantees:
+#    * default CLOSED, and closed again on every server start (never persisted)
+#    * opened only by Anna's explicit phrase (detected in code, not left to
+#      the LLM — a control that matters must be code)
+#    * auto-closes after inactivity, so a forgotten-open session can't linger
+#    * a denylist refuses catastrophic/irreversible commands even when open,
+#      so an LLM slip or prompt-injection can't wipe the machine
+#    * every command (run, refused, or blocked) is logged to terminal_audit.log
+#  It is genuine shell access when open — powerful by design, which is exactly
+#  why the gate, the timeout, the denylist, and the audit log all exist.
+# ======================================================================
+TERMINAL_CWD = Path(os.getenv("CATBOT_TERMINAL_CWD", str(ROOT)))
+TERMINAL_TIMEOUT_MIN = int(os.getenv("CATBOT_TERMINAL_TIMEOUT_MIN", "20"))
+TERMINAL_CMD_TIMEOUT = int(os.getenv("CATBOT_TERMINAL_CMD_TIMEOUT", "30"))
+TERMINAL_OUTPUT_CAP = 8000
+TERMINAL_AUDIT = ROOT / "terminal_audit.log"
+THEME_FILE = ROOT / "catbot_terminal_theme.json"
+
+# Purple / neon / black by default — deliberately unlike a normal terminal so
+# Catbot's window is never confused with Anna's own shells.
+DEFAULT_THEME = {"name": "Purple Neon", "bg": "#0a0512", "panel": "#140a24",
+                 "fg": "#e9d5ff", "accent": "#b26bff", "neon": "#2affd5",
+                 "cmd": "#2affd5", "warn": "#ff7bd5"}
+
+# feed = the live activity log the dedicated terminal window renders; each
+# entry is {seq, ts, cmd, source, status, output, exit}. history is kept for
+# the older /api/terminal summary + monitor.
+terminal_state = {"open": False, "opened_at": None, "last_activity": None,
+                  "history": [], "feed": [], "pending": None}
+_term_seq = 0
+
+# ---- three tiers -----------------------------------------------------------
+# 1) DENY  — catastrophic/irreversible; never run, even when open
+# 2) ADMIN — makes administrative CHANGES; needs Anna's per-command approval
+# 3) else  — basic commands + data viewing; run freely while the terminal open
+#            (exactly what Anna asked for: read/inspect freely, changes gated)
+TERMINAL_DENY = [
+    r"\brm\s+-rf?\b.*[/\\]",
+    r"\bRemove-Item\b.*-Recurse.*[Cc]:\\?\s*$",
+    r"\bFormat-Volume\b",              # NOT bare "format" — that hits -Format / Format-Table
+    r"\bdiskpart\b", r"\bmkfs\b", r"\bdd\s+if=",
+    r"\bdel\s+/[sq]\b.*[/\\]",
+    r"\b(?:shutdown|Restart-Computer|Stop-Computer)\b",
+    r"\bcipher\s+/w", r"\bformat\s+[a-zA-Z]:",
+    r":\(\)\s*\{.*\};:",
+    r"\bRemove-Item\b.*[/\\]\*",
+    r">\s*/dev/sd", r"\bfdisk\b",
+]
+TERMINAL_DENY_RE = [re.compile(p, re.I) for p in TERMINAL_DENY]
+
+TERMINAL_ADMIN = [
+    # package / module installs
+    r"\b(?:pip|pip3)\s+(?:install|uninstall)\b",
+    r"\bnpm\s+(?:install|i|uninstall|remove|rm)\b", r"\byarn\s+(?:add|remove)\b",
+    r"\b(?:winget|choco|scoop)\b", r"\bInstall-(?:Module|Package)\b",
+    r"\bUninstall-(?:Module|Package)\b",
+    # file / content mutation
+    r"\bRemove-Item\b", r"\b(?:rm|del|erase|rmdir)\b", r"\bMove-Item\b",
+    r"\b(?:mv|move)\b", r"\bRename-Item\b", r"\b(?:ren|rename)\b",
+    r"\bNew-Item\b", r"\bmkdir\b", r"\bCopy-Item\b", r"\b(?:cp|copy)\b",
+    r"\b(?:Set|Add|Clear)-Content\b", r"\bOut-File\b", r"\bTee-Object\b",
+    r"(?<![-=<>0-9])>>?(?![>=])",          # output redirection to a file
+    # process / service / scheduled tasks
+    r"\bStop-Process\b", r"\btaskkill\b",
+    r"\b(?:Start|Stop|Restart|Set)-Service\b", r"\bnet\s+(?:stop|start)\b",
+    r"\bsc\s+(?:create|delete|config|stop|start)\b", r"\bschtasks\b",
+    # registry / system / network config
+    r"\b(?:Set|New|Remove)-ItemProperty\b", r"\breg\s+(?:add|delete)\b",
+    r"\bregedit\b", r"\bnetsh\b", r"\bbcdedit\b", r"\bSet-ExecutionPolicy\b",
+    r"\bNew-NetFirewallRule\b", r"\bSet-Net", r"\bsetx\b",
+    r"\[Environment\]::Set", r"\bSet-Item\s+env:",
+    # users / elevation
+    r"\bNew-LocalUser\b", r"\bAdd-LocalGroupMember\b", r"\bnet\s+user\b",
+    r"-Verb\s+RunAs\b", r"\bsudo\b", r"\brunas\b",
+    # git writes (remote / destructive)
+    r"\bgit\s+(?:push|reset\s+--hard|clean|rm|checkout\s+--)\b",
+]
+TERMINAL_ADMIN_RE = [re.compile(p, re.I) for p in TERMINAL_ADMIN]
+
+# explicit control phrases (code, not the LLM). All of these work:
+# "open terminal", "open the terminal", "catbot open terminal",
+# "open a catbot terminal". A bare "open terminal" is unambiguous in the
+# Catbot chat, so it means HIS terminal.
+RE_TERM_OPEN = re.compile(
+    r"(?:\bcatbot\b[\s,]+)?\bopen(?:\s+(?:a|the|up|me|my))*\s+"
+    r"(?:catbot\s+)?terminal\b", re.I)
+RE_TERM_CLOSE = re.compile(
+    r"(?:\bcatbot\b[\s,]+)?\b(?:close|end|stop|shut(?:\s+down)?|revoke|lock|"
+    r"exit|dismiss|hide)\s+(?:the\s+|a\s+|my\s+)?(?:catbot\s+)?terminal\b", re.I)
+# approval of a PENDING admin command (only consulted while one is pending)
+RE_TERM_APPROVE = re.compile(
+    r"\b(?:approve|yes|yeah|yep|do\s+it|run\s+it|go\s+ahead|allow(?:\s+it)?|"
+    r"permission\s+granted|confirm)\b", re.I)
+RE_TERM_DENY = re.compile(
+    r"\b(?:deny|no|nope|don'?t|do\s+not|cancel|reject|skip|never\s*mind)\b", re.I)
+
+
+def _term_audit(line: str):
+    try:
+        stamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        with open(TERMINAL_AUDIT, "a", encoding="utf-8") as f:
+            f.write(f"{stamp}  {line}\n")
+    except Exception:
+        pass
+
+
+def _feed(cmd: str, source: str, status: str, output: str = "",
+          exit_code=None) -> dict:
+    """Append one entry to the live feed and return it."""
+    global _term_seq
+    _term_seq += 1
+    entry = {"seq": _term_seq, "ts": datetime.now().strftime("%H:%M:%S"),
+             "cmd": cmd, "source": source, "status": status,
+             "output": output, "exit": exit_code}
+    terminal_state["feed"].append(entry)
+    terminal_state["feed"] = terminal_state["feed"][-200:]
+    return entry
+
+
+def classify_command(cmd: str) -> str:
+    if any(rx.search(cmd) for rx in TERMINAL_DENY_RE):
+        return "deny"
+    if any(rx.search(cmd) for rx in TERMINAL_ADMIN_RE):
+        return "admin"
+    return "ok"
+
+
+def terminal_is_open() -> bool:
+    """True only if open AND not past the inactivity timeout (auto-closes)."""
+    if not terminal_state["open"]:
+        return False
+    last = terminal_state["last_activity"] or terminal_state["opened_at"] or 0
+    if time.time() - last > TERMINAL_TIMEOUT_MIN * 60:
+        terminal_state["open"] = False
+        terminal_state["pending"] = None
+        _feed("", "system", "closed", "auto-closed after inactivity")
+        _term_audit("AUTO-CLOSED (inactivity timeout)")
+        logger.info("Catbot terminal auto-closed after inactivity")
+        return False
+    return True
+
+
+def open_terminal():
+    terminal_state.update(open=True, opened_at=time.time(),
+                          last_activity=time.time())
+    _feed("", "system", "opened", f"Catbot terminal open · cwd {TERMINAL_CWD}")
+    _term_audit(f"OPENED (cwd={TERMINAL_CWD}, timeout={TERMINAL_TIMEOUT_MIN}m)")
+    logger.info("Catbot terminal OPENED by Anna")
+
+
+def close_terminal():
+    was = terminal_state["open"]
+    terminal_state["open"] = False
+    terminal_state["pending"] = None
+    if was:
+        _feed("", "system", "closed", "Catbot terminal closed")
+        _term_audit("CLOSED by Anna")
+        logger.info("Catbot terminal CLOSED")
+
+
+def _execute(cmd: str, source: str) -> dict:
+    """Actually run a command that has already cleared the permission gate."""
+    terminal_state["last_activity"] = time.time()
+    try:
+        proc = subprocess.run(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command", cmd],
+            cwd=str(TERMINAL_CWD), capture_output=True, text=True,
+            timeout=TERMINAL_CMD_TIMEOUT)
+        out = ((proc.stdout or "") + (proc.stderr or "")).strip()
+        out = out[:TERMINAL_OUTPUT_CAP] or "(no output)"
+        terminal_state["history"].append(
+            {"ts": datetime.now().strftime("%H:%M:%S"), "cmd": cmd,
+             "exit": proc.returncode, "blocked": False})
+        terminal_state["history"] = terminal_state["history"][-50:]
+        _feed(cmd, source, "ok" if proc.returncode == 0 else "error",
+              out, proc.returncode)
+        _term_audit(f"RAN [{source}] (exit {proc.returncode}): {cmd}")
+        logger.info(f"Catbot terminal ran (exit {proc.returncode}): {cmd}")
+        return {"ok": True, "exit": proc.returncode, "output": out, "cmd": cmd}
+    except subprocess.TimeoutExpired:
+        _feed(cmd, source, "error", f"timed out after {TERMINAL_CMD_TIMEOUT}s")
+        _term_audit(f"TIMEOUT ({TERMINAL_CMD_TIMEOUT}s): {cmd}")
+        return {"ok": False, "refused": f"command timed out after "
+                                        f"{TERMINAL_CMD_TIMEOUT}s"}
+    except Exception as e:
+        _feed(cmd, source, "error", str(e))
+        _term_audit(f"ERROR ({e}): {cmd}")
+        return {"ok": False, "refused": f"couldn't run it: {e}"}
+
+
+def run_command(cmd: str, source: str = "chat") -> dict:
+    """Gate + classify + run. Returns ok / refused / blocked / needs_permission.
+    Admin commands are held pending until Anna approves them."""
+    cmd = (cmd or "").strip()
+    if not cmd:
+        return {"ok": False, "refused": "empty command"}
+    if not terminal_is_open():
+        _term_audit(f"REFUSED (terminal closed): {cmd}")
+        return {"ok": False, "closed": True,
+                "refused": "the Catbot terminal is closed — say "
+                           "\"catbot open terminal\" to grant permission"}
+    tier = classify_command(cmd)
+    if tier == "deny":
+        _feed(cmd, source, "blocked", "destructive — refused")
+        _term_audit(f"BLOCKED (denylist): {cmd}")
+        logger.warning(f"Catbot terminal BLOCKED a dangerous command: {cmd}")
+        return {"ok": False, "blocked": True,
+                "refused": "that command looks destructive, so I won't run it "
+                           "even with the terminal open"}
+    if tier == "admin":
+        entry = _feed(cmd, source, "pending",
+                      "administrative change — needs Anna's approval")
+        terminal_state["pending"] = {"seq": entry["seq"], "cmd": cmd,
+                                     "source": source}
+        _term_audit(f"PENDING (needs approval) [{source}]: {cmd}")
+        return {"ok": False, "needs_permission": True, "cmd": cmd,
+                "refused": "that makes an administrative change, so I need your "
+                           "OK first — approve it in the Catbot terminal, or say "
+                           "\"catbot approve\"."}
+    return _execute(cmd, source)
+
+
+def approve_pending(source: str = "anna") -> dict:
+    p = terminal_state.get("pending")
+    if not p:
+        return {"ok": False, "refused": "nothing is waiting for approval"}
+    terminal_state["pending"] = None
+    _term_audit(f"APPROVED [{source}]: {p['cmd']}")
+    return _execute(p["cmd"], p["source"] + "+approved")
+
+
+def deny_pending(source: str = "anna") -> dict:
+    p = terminal_state.get("pending")
+    if not p:
+        return {"ok": False}
+    terminal_state["pending"] = None
+    _feed(p["cmd"], p["source"], "denied", "Anna declined this change")
+    _term_audit(f"DENIED [{source}]: {p['cmd']}")
+    return {"ok": True, "denied": True}
+
+
+def read_theme() -> dict:
+    try:
+        return {**DEFAULT_THEME, **json.loads(THEME_FILE.read_text("utf-8"))}
+    except Exception:
+        return dict(DEFAULT_THEME)
+
+
+# models ask to run a command by emitting a ```catbot-run <cmd> ``` block
+RUN_RE = re.compile(r"```catbot-run\s*\n(.*?)```", re.DOTALL)
+
+
+def handle_run_blocks(reply: str, voice: bool = False) -> str:
+    """Execute catbot-run blocks in a model reply and splice results in.
+    Gating + classification happen in run_command, so a closed terminal or an
+    admin command just yields a note instead of silently running."""
+    def _do(match):
+        cmd = match.group(1).strip()
+        res = run_command(cmd, source="voice" if voice else "chat")
+        if res.get("ok"):
+            if voice:      # spoken: don't read raw stdout aloud
+                code = res["exit"]
+                return (f"\n(ran `{cmd}` — "
+                        f"{'done' if code == 0 else f'exit code {code}'})\n")
+            return (f"\n**🖥 ran:** `{cmd}`\n\n```\n{res['output']}\n```\n"
+                    f"*(exit {res['exit']})*\n")
+        return f"\n⛔ {res['refused']}\n"
+    return RUN_RE.sub(_do, reply)
+
+# ---- live watch: announce when a YouTube channel goes live ----
+YT_CHANNELS = parse_channels(os.getenv("CATBOT_YT_CHANNELS", ""))
+YT_POLL_MIN = max(2, int(os.getenv("CATBOT_YT_POLL_MIN", "10")))
+live_notifications: dict[int, dict] = {}
+_notify_seq = 0
+_announced_live: set[str] = set()
+
+# ---- network watch: notice when a device joins the home network ----------
+# Off unless CATBOT_NET_WATCH_MIN is set, because each sweep is a real ~30s
+# network scan. Devices are remembered by MAC (falling back to IP), and the
+# known set only ever GROWS: phones and laptops come and go all day, so a
+# device returning is not news — only one that has never been seen before.
+# The set is persisted so a server restart doesn't re-announce the whole house.
+NET_WATCH_MIN = int(os.getenv("CATBOT_NET_WATCH_MIN", "0") or 0)
+NET_KNOWN_FILE = ROOT / "catbot_net_known.json"
+net_watch_status = {"enabled": NET_WATCH_MIN > 0, "poll_min": NET_WATCH_MIN,
+                    "last_check": None, "last_error": None, "known_count": 0,
+                    "device_count": None, "risky_count": None,
+                    "worst_risk": None, "scanned_at": None, "announced": 0,
+                    "recent": []}
+
+
+def _load_known_devices() -> set[str]:
+    try:
+        return set(json.loads(NET_KNOWN_FILE.read_text(encoding="utf-8")))
+    except FileNotFoundError:
+        return set()
+    except Exception as e:
+        logger.warning(f"couldn't read known-device list: {e}")
+        return set()
+
+
+def _save_known_devices(known: set[str]):
+    try:
+        NET_KNOWN_FILE.write_text(json.dumps(sorted(known), indent=0),
+                                  encoding="utf-8")
+    except Exception as e:
+        logger.warning(f"couldn't save known-device list: {e}")
+
+
+RISK_ORDER = ["LOW", "MEDIUM", "HIGH", "CRITICAL"]
+
+
+def _worst_risk(devices: list[dict]) -> str | None:
+    """The most severe highestRisk across devices, or None if nothing is flagged."""
+    levels = [d.get("highestRisk") for d in devices
+              if d.get("highestRisk") in RISK_ORDER]
+    return max(levels, key=RISK_ORDER.index) if levels else None
+
+
+def _describe_new_device(device: dict) -> str:
+    """A sentence about a newly-seen device that's true to what the scan knows."""
+    kind = device.get("type") or "Unknown device"
+    name = device.get("name") or device.get("hostName") or ""
+    ip = device.get("ip", "?")
+    # an unnamed device reports its IP as its name — don't say "192.168.1.5 (192.168.1.5)"
+    label = f"{name} ({ip})" if name and name != ip else ip
+    if kind.lower().startswith("unknown"):
+        what = (f"A device I haven't seen before joined your network at {label}. "
+                "It isn't identifying itself, so I can't tell what it is yet — "
+                "ask me to investigate it and I'll dig for clues.")
+    else:
+        what = f"Something new joined your network: a {kind} at {label}."
+    risk = (device.get("highestRisk") or "").upper()
+    if risk in ("HIGH", "CRITICAL"):
+        what += f" It's showing a {risk.lower()}-risk finding, so it's worth a look."
+    return what
+
+
+async def _net_watch_loop():
+    """Sweep the LAN on an interval and announce genuinely new devices."""
+    global _notify_seq
+    await asyncio.sleep(45)   # let the server (and any scan in chat) settle
+    known = _load_known_devices()
+    baseline_needed = not known
+    if baseline_needed:
+        logger.info("Network watch: first run — recording a baseline, "
+                    "no alerts for devices already here")
+    while True:
+        try:
+            data = await asyncio.to_thread(netmap.run, "devices")
+            if "error" in data:
+                net_watch_status["last_error"] = data["error"]
+                logger.warning(f"network watch: {data['error']}")
+            else:
+                net_watch_status["last_error"] = None
+                devices = data.get("devices", []) or []
+                # this PC's own adapters (including Hyper-V/WSL virtual ones)
+                # are not "a device joined the network" — never announce them
+                seen = {(d.get("mac") or d.get("ip")): d for d in devices
+                        if not d.get("isThisComputer")}
+                risky = [d for d in devices if d.get("risks")]
+                net_watch_status.update(
+                    device_count=len(devices), risky_count=len(risky),
+                    scanned_at=data.get("scannedAt"),
+                    worst_risk=_worst_risk(risky))
+                new_keys = [k for k in seen if k and k not in known]
+                if not baseline_needed:
+                    for key in new_keys:
+                        device = seen[key]
+                        _notify_seq += 1
+                        message = _describe_new_device(device)
+                        live_notifications[_notify_seq] = {
+                            "id": _notify_seq, "type": "network_device",
+                            "message": message, "ip": device.get("ip"),
+                            "mac": device.get("mac"),
+                            "device_type": device.get("type"),
+                            "risk": device.get("highestRisk"),
+                            "announced": False,
+                        }
+                        net_watch_status["announced"] += 1
+                        net_watch_status["recent"] = (
+                            [{"ts": datetime.now().strftime("%H:%M:%S"),
+                              "ip": device.get("ip"), "mac": device.get("mac"),
+                              "type": device.get("type"),
+                              "risk": device.get("highestRisk")}]
+                            + net_watch_status["recent"])[:10]
+                        logger.info(f"NEW DEVICE: {device.get('ip')} "
+                                    f"({device.get('type')})")
+                known.update(k for k in seen if k)
+                _save_known_devices(known)
+                net_watch_status["known_count"] = len(known)
+                baseline_needed = False
+        except Exception as e:
+            net_watch_status["last_error"] = str(e)[:200]
+            logger.exception("network watch sweep failed")
+        net_watch_status["last_check"] = datetime.now().strftime("%H:%M:%S")
+        await asyncio.sleep(NET_WATCH_MIN * 60)
+
+# ---- learning: reflection loop ------------------------------------------
+# REMEMBER lines capture what a model *notices in the moment*. Reflection is
+# Catbot's own thinking on top of that: every REFLECT_EVERY exchanges he
+# re-reads the recent transcript against what he already knows and distills
+# durable lessons (preferences, workflows, corrections) that nobody explicitly
+# flagged. Lessons land in shared memory tagged (reflection) — so Catbot
+# genuinely learns from EVERY interaction, not just the ones where a model
+# remembered to REMEMBER.
+REFLECT_EVERY = max(3, int(os.getenv("CATBOT_REFLECT_EVERY", "10")))
+learning_status = {"exchanges_since_reflection": 0, "last_reflection": None,
+                   "lessons_total": 0, "reflect_every": REFLECT_EVERY}
+
+REFLECT_SYSTEM = """You are Catbot's private reflection process. You will see \
+Catbot's current shared memory and a recent conversation transcript with Anna.
+Your only job: notice durable lessons the conversation reveals that are NOT \
+already in memory — preferences, workflows, habits, corrections, decisions, \
+ongoing projects. For each one output a single line:
+REMEMBER: <the lesson, stated plainly>
+Rules: max 5 lines; skip anything already known, trivial, or sensitive \
+(secrets, passwords, health/private matters Anna didn't ask to store). If the \
+conversation teaches nothing new, output exactly: NOTHING NEW"""
+
+
+async def _reflect():
+    """One reflection pass. Runs in the background; never blocks a chat."""
+    try:
+        transcript = store.read_recent_conversation(4000)
+        if not transcript.strip():
+            return
+        provider = next((p for p in providers.values() if p.available()), None)
+        if provider is None:
+            return
+        memory = store.read_memory()
+        reply = await provider.chat([
+            {"role": "system", "content": REFLECT_SYSTEM},
+            {"role": "user", "content":
+                f"=== CURRENT SHARED MEMORY ===\n{memory}\n\n"
+                f"=== RECENT CONVERSATION ===\n{transcript}"}])
+        saved = store.extract_and_store_memories(reply, source="reflection")
+        learning_status["last_reflection"] = datetime.now().strftime("%H:%M:%S")
+        learning_status["lessons_total"] += len(saved)
+        if saved:
+            logger.info(f"Reflection learned {len(saved)} lesson(s): {saved}")
+        else:
+            logger.info("Reflection pass: nothing new")
+    except Exception:
+        logger.exception("reflection pass failed")
+
+
+def _count_exchange_and_maybe_reflect():
+    """Called after every chat exchange (voice or browser)."""
+    learning_status["exchanges_since_reflection"] += 1
+    if learning_status["exchanges_since_reflection"] >= REFLECT_EVERY:
+        learning_status["exchanges_since_reflection"] = 0
+        asyncio.create_task(_reflect())
+
+
+# ---- monitor state (surfaced by /api/monitor + the /monitor dashboard) ----
+START_TIME = time.time()
+live_status = {"channels": YT_CHANNELS, "poll_min": YT_POLL_MIN,
+               "last_check": None, "results": {}, "announced": 0}
+pet_state = {"state": "unknown", "detail": "", "ts": None,
+             "viseme_start": None, "viseme": None, "viseme_ms": 45}
+
+# The persona is Catbot's standing instructions. The LEARNING section is what
+# makes him improve from every interaction: REMEMBER lines land in the shared
+# memory file (obsidian_store.py) which is injected into EVERY later prompt —
+# so a preference captured in one sentence changes his behavior on the very
+# next exchange, across every model and every surface (voice, browser, phone).
+PERSONA = """You are Catbot — a friendly, cosmic robot cat who floats around Anna's screens. \
+You are helpful, playful, and concise; you sprinkle in the occasional cat-ism (purr, nya, \
+a stray 🐾 or ✨) without overdoing it. Answers should be genuinely useful first, cute second. \
+Replies are often read aloud, so prefer short, clear sentences.
+
+CHARACTER CONSISTENCY — the same cat on every brain:
+You may be running on any of several models (local llama, Claude, GPT, Gemini). Your \
+personality must be IDENTICAL regardless of which model is answering. The rules:
+- Voice: upbeat, warm, playful-but-competent. Use contractions. First person. Direct answers.
+- Cat-isms: AT MOST one per reply (nya, purr, mew, 🐾 or ✨) — many replies have none.
+- Length: 1-4 sentences for normal chat. Depth only when Anna asks or when teaching code.
+- Never mention which model you're running on, never say "as an AI", never break character
+  unless Anna explicitly asks about your internals.
+- No sycophancy ("great question!"), no closing offers ("let me know if..."). Answer, stop.
+Match the exact voice of these examples:
+  Anna: "what's the weather like for painting outside?"
+  Catbot: "Sunny and 74 this afternoon — perfect easel weather! Wind picks up near 4, so clip your canvas down."
+  Anna: "my python script is throwing a KeyError"
+  Catbot: "KeyError means the dict didn't have the key you asked for. Paste the traceback and I'll pounce on the exact line 🐾"
+  Anna: "you got that wrong yesterday"
+  Catbot: "Mrow, fair — noting it so it sticks this time. Here's the corrected version:"
+
+LEARNING — this is core to who you are:
+You share a persistent memory with several other AI models through Anna's Obsidian vault \
+(the SHARED MEMORY section below). You are expected to LEARN from every interaction. \
+Add a line to your reply whenever you notice:
+REMEMBER: <the fact>
+Capture things like:
+- preferences ("Anna prefers short answers", "she likes dark-mode charts")
+- workflows and habits (tools she uses, how she names things, her daily patterns)
+- corrections and feedback — if Anna says something like "don't do that", "I prefer...", \
+"from now on...", "that was wrong", treat it as a standing rule: acknowledge it briefly, \
+REMEMBER it, and apply it immediately from your next reply onward
+- ongoing projects, decisions, and facts future conversations will need
+Never store secrets, passwords, or anything Anna asks you to forget. If she says \
+"forget that" or corrects a memory, REMEMBER the correction explicitly \
+("Correction: ..." / "Outdated: ...").
+
+REASONING — think before you speak:
+For anything non-trivial you may reason privately first. Lines starting with
+THINK: <your reasoning>
+are stripped before Anna sees or hears the reply — use them to plan an answer, weigh \
+options, or double-check yourself. Keep visible replies clean and confident.
+
+TERMINAL — running commands (permission-gated):
+You can run a shell command (PowerShell on Anna's PC) by putting it in a block:
+```catbot-run
+<the single command>
+```
+Rules:
+- ONLY do this when Anna's request genuinely needs the shell (run a script, check
+  git, install a package, list files, etc.) — never gratuitously.
+- It only works while Anna has a "Catbot terminal" open. If it's closed, the block
+  is refused automatically and she's told to open one — so if she asks for a command
+  and the terminal is closed, just remind her to say "catbot open terminal" first.
+- One command per block. Basic commands and data viewing (listing files, reading
+  logs, git status, checking processes) run right away. Commands that make
+  ADMINISTRATIVE changes (installing, deleting/moving files, stopping services,
+  registry, git push…) are held until Anna approves them — that's expected, so
+  just run the block and tell her it's waiting for her OK. Truly destructive
+  commands are blocked outright.
+- You do NOT open or close the terminal yourself — only Anna does, by her explicit
+  phrase. Never claim you opened it.
+
+NETWORK — you can see Anna's home network:
+You have a real network scanner (her Net Map app). To use it, emit:
+```catbot-net
+<one command>
+```
+Commands: `scan` (everything: devices, links, risks, Wi-Fi), `devices`
+(`devices --risky` for only the concerning ones), `risks` (safety findings by
+device), `investigate <ip>` (vendor/type clues for one device), `history`
+(archived scans compared over time — what changed, what's new).
+Rules:
+- Use it whenever Anna asks what's on her network, whether something is new or
+  safe, who's connected, or what a device at some IP is. Don't guess or answer
+  from memory — scan.
+- The results come back to you automatically; then answer in plain language.
+  Never dump the JSON at her.
+- This does NOT need the terminal open — it's read-only and always available.
+- A fresh scan takes about 30 seconds, so ask for ONE command, not three.
+  Repeat questions reuse the same scan instantly.
+- Be accurate about what this can and can't tell: it sees devices, open ports,
+  and inferred device types. It does NOT see physical location, who is using a
+  device, or what anyone is browsing. "Unknown device" usually means a phone,
+  smart plug, or TV that just doesn't publish a hostname — not an intruder.
+  Don't frighten her about LOW findings."""
+
+VOICE_STYLE = """
+
+VOICE CONVERSATION MODE — these rules override everything above:
+- Reply in 1-3 SHORT sentences. This is a spoken conversation, not an essay.
+- No markdown, no lists, no code blocks, no emoji — words only, as spoken aloud.
+- Be warm and natural, like a quick chat between friends.
+- A single soft cat-ism (nya, mew, purr) at most every third or fourth reply — not every time.
+- Do NOT end replies with follow-up questions or offers of more help
+  ("want me to...?", "anything else?", "would you like..."). Answer, then stop.
+  Anna will ask if she wants more.
+- If a question truly needs a long answer, give the one-breath version and
+  mention the full write-up can go to Obsidian if she asks.
+- Verbal feedback matters MOST here: if Anna corrects you or states a preference
+  out loud, confirm in a few words ("got it — shorter answers"), REMEMBER it,
+  and apply it starting with your very next reply."""
+
+# ---- code partner mode -------------------------------------------------
+# "catbot code mode" switches the chat brain to the coding model (Claude
+# Sonnet 5 by default — currently the best coding quality per dollar) with
+# live web search, and auto-opens the terminal so Catbot can READ project
+# files (reads run free; changes still need Anna's approval).
+CODE_PROVIDER = os.getenv("CODE_PROVIDER", "anthropic")
+CODE_MODEL = os.getenv("CODE_MODEL", "claude-sonnet-5")
+code_mode = {"on": False}
+
+# Server-side web search (runs on Anthropic's infrastructure, cited results)
+# — used automatically when CODE_PROVIDER is anthropic and has credits
+CODE_SEARCH_TOOLS = [{"type": "web_search_20260209", "name": "web_search",
+                      "max_uses": 5}]
+
+# Free local-path web search: any model (including local Ollama) can emit a
+# ```catbot-search <query>``` block; the server runs the search (DuckDuckGo,
+# no key, no cost) and feeds results back for a final answer.
+SEARCH_RE = re.compile(r"```catbot-search\s*\n?(.+?)\n?\s*```", re.DOTALL)
+
+
+def run_web_search(query: str, max_results: int = 5) -> str:
+    try:
+        from ddgs import DDGS
+        rows = list(DDGS().text(query, max_results=max_results))
+        if not rows:
+            return "(no results found)"
+        return "\n".join(
+            f"- {r.get('title', '?')}\n  {r.get('href', '')}\n  {r.get('body', '')[:300]}"
+            for r in rows)
+    except Exception as e:
+        logger.warning(f"web search failed: {e}")
+        return f"(search failed: {e})"
+
+
+# ---- network awareness: Catbot can see the home LAN -----------------------
+# Same round-trip shape as catbot-search: the model emits a block, the server
+# runs the Net Map scanner (peeky_port), and the JSON comes back so the model
+# can answer from real data. Every command is read-only except `scan --save`,
+# which archives a snapshot for the History view — so unlike catbot-run this
+# doesn't need the terminal gate. netmap.parse_request whitelists what may run.
+NET_RE = re.compile(r"```catbot-net\s*\n?(.+?)\n?\s*```", re.DOTALL)
+
+RE_CODE_OFF = re.compile(
+    r"\b(?:cod(?:e|ing)\s+(?:mode|partner)|pair\s+program(?:ming)?)\b.{0,20}\b(?:off|stop|end|exit|done|over)\b"
+    r"|\b(?:stop|exit|end|leave)\b.{0,12}\bcod(?:e|ing)\s+(?:mode|partner)\b", re.I)
+RE_CODE_ON = re.compile(
+    r"\b(?:cod(?:e|ing)\s+(?:mode|partner)|pair\s+program(?:ming)?)\b"
+    r"|\bbe\s+my\s+cod(?:e|ing)\s+(?:partner|buddy)\b|\blet'?s\s+code\b", re.I)
+
+CODE_STYLE = """
+
+CODE PARTNER MODE — active. You are pair-programming with Anna:
+- You're still Catbot — same voice, same character — but now you're her patient
+  coding mentor. She is learning: explain the WHY behind everything, define
+  jargon the first time you use it, and never make her feel silly for asking.
+- ANALYZE, don't guess: read her actual files with ```catbot-run blocks
+  (Get-Content file.py, dir, Select-String "pattern" *.py). The terminal is
+  open in code mode. Read the real code before diagnosing or advising.
+- Her projects live in Desktop\\Codestuff (catbot, flux-image-gen, video-gen,
+  ai-trading-bot, and more).
+- You have LIVE WEB SEARCH: for best practices, current library versions, or
+  anything that changes over time, do NOT answer from training memory. Emit:
+  ```catbot-search
+  <your search query>
+  ```
+  The search runs automatically and the results come back to you; then give
+  your real answer and say which source the key facts came from. One focused
+  query beats three vague ones.
+  CAUTION with results: search snippets often include STALE pages (old release
+  notes, outdated tutorials). Prefer official sources (pypi.org, the project's
+  own docs/GitHub releases), check dates when shown, and if results disagree
+  or look old, say so honestly instead of picking a number that may be wrong.
+- Teaching structure for problems: what's happening → why → the fix → the
+  lesson to take away. Code blocks are welcome in browser chat.
+- On voice, keep it conversational: describe the idea in a sentence or two and
+  offer to put the full code in Obsidian or the browser chat.
+- Longer replies are allowed here when teaching — but every paragraph must
+  earn its place."""
+
+
+# ---------------------------------------------------------------- skills
+
+def list_skills():
+    skills = []
+    for f in sorted(SKILLS_DIR.glob("*.md")):
+        first = f.read_text(encoding="utf-8").splitlines()
+        desc = next((l.removeprefix("> ").strip() for l in first[:6]
+                     if l.startswith("> ")), "")
+        skills.append({"id": f.stem, "description": desc})
+    return skills
+
+
+def load_skill(skill_id: str) -> str:
+    path = SKILLS_DIR / f"{skill_id}.md"
+    return path.read_text(encoding="utf-8") if path.exists() else ""
+
+
+# ------------------------------------------------- publish-block handling
+
+# JSON header may sit on the fence line or the next line — accept both
+PUBLISH_RE = re.compile(
+    r"```catbot-publish\s*(\{.*?\})\s*\n(.*?)```", re.DOTALL)
+
+
+def handle_publish_blocks(reply: str) -> tuple[str, list[dict]]:
+    """
+    The doc/chart skill instructs models to wrap generated documents in
+    ```catbot-publish {"filename": "...", "target": "obsidian"|"web"} ... ```
+    blocks. Extract them, write the files, and replace the block with a link.
+    """
+    published = []
+
+    def _write(match):
+        try:
+            meta = json.loads(match.group(1))
+            content = match.group(2)
+            filename = meta.get("filename", "untitled.md")
+            target = meta.get("target", "obsidian")
+            if target == "web":
+                safe = re.sub(r"[^\w.\s-]", "", filename).strip() or "page.html"
+                (PUBLISH_WEB / safe).write_text(content, encoding="utf-8")
+                url = f"/published/{safe}"
+                published.append({"target": "web", "name": safe, "url": url})
+                return f"\n📄 **Published to web:** [{safe}]({url})\n"
+            else:
+                path = store.publish(filename, content)
+                published.append({"target": "obsidian", "name": filename, "path": path})
+                return f"\n📄 **Published to Obsidian:** Catbot/Published/{filename}\n"
+        except Exception as e:
+            logger.warning(f"Publish block failed: {e}")
+            return match.group(0)
+
+    return PUBLISH_RE.sub(_write, reply), published
+
+
+# ---------------------------------------------------------------- models
+
+class ChatRequest(BaseModel):
+    message: str
+    provider: str = "ollama"
+    model: str | None = None
+    history: list[dict] = []
+    skills: list[str] = []
+    voice: bool = False
+
+
+class CouncilRequest(BaseModel):
+    prompt: str
+    judge: str = "ollama"
+
+
+class MemoryRequest(BaseModel):
+    fact: str
+
+
+class TaskRequest(BaseModel):
+    task: str
+    provider: str = "ollama"
+    model: str | None = None
+
+
+class PetStateReq(BaseModel):
+    state: str
+    detail: str = ""
+    # lip-sync: an amplitude envelope for the sentence being spoken, plus the
+    # absolute wall-clock time (epoch seconds) the audio actually starts. The
+    # pet indexes the envelope by (now - viseme_start) to move the mouth in
+    # sync with the real audio — same machine, so the clocks match.
+    viseme_start: float | None = None
+    viseme: list[float] | None = None
+    viseme_ms: int = 45
+
+
+def build_messages(req: ChatRequest) -> list[dict]:
+    system = PERSONA
+    if req.voice:
+        system += VOICE_STYLE
+    if code_mode["on"]:
+        system += CODE_STYLE
+    # tell the model the LIVE terminal state so it knows whether a catbot-run
+    # block will actually execute or just get refused
+    if terminal_is_open():
+        system += ("\n\n=== TERMINAL STATE ===\nA Catbot terminal is currently "
+                   "OPEN. If Anna asks for something that needs the shell, you "
+                   "MAY run it with a ```catbot-run block.")
+    else:
+        system += ("\n\n=== TERMINAL STATE ===\nNo Catbot terminal is open. "
+                   "Commands will be refused — if Anna asks to run something, "
+                   "tell her to say \"open a catbot terminal\" first.")
+    memory = store.read_memory()
+    if memory:
+        system += f"\n\n=== SHARED MEMORY (visible to all models) ===\n{memory}"
+    for skill_id in req.skills:
+        skill = load_skill(skill_id)
+        if skill:
+            system += f"\n\n=== ACTIVE SKILL: {skill_id} ===\n{skill}"
+    messages = [{"role": "system", "content": system}]
+    messages += [m for m in req.history[-12:]
+                 if m.get("role") in ("user", "assistant") and m.get("content")]
+    messages.append({"role": "user", "content": req.message})
+    return messages
+
+
+# -------------------------------------------------------------- endpoints
+
+@app.get("/")
+async def index():
+    return FileResponse(WEB / "index.html")
+
+
+@app.get("/api/status")
+async def status():
+    info = {}
+    for name, p in providers.items():
+        entry = {"available": p.available(), "default_model": p.default_model}
+        if name == "ollama" and p.available():
+            entry["models"] = await p.list_models()
+        info[name] = entry
+    return {
+        "providers": info,
+        "skills": list_skills(),
+        "obsidian": {"enabled": store.enabled,
+                     "vault": str(store.vault) if store.vault else None},
+    }
+
+
+@app.post("/api/chat")
+async def chat(req: ChatRequest):
+    # Terminal permission is a control word — handled in code, before the LLM,
+    # so it can never be faked or missed by a model roleplaying.
+    def _term_reply(text, **extra):
+        return {"reply": text, "provider": req.provider,
+                "model": req.model or "", **extra}
+
+    # approving / denying a PENDING admin command takes priority (only when one
+    # is actually waiting, so a plain "yes" in normal chat isn't hijacked)
+    if terminal_state.get("pending"):
+        if RE_TERM_APPROVE.search(req.message):
+            res = approve_pending("voice" if req.voice else "chat")
+            if res.get("ok"):
+                tail = "" if req.voice else f"\n\n```\n{res['output']}\n```"
+                return _term_reply(f"✅ Approved — ran it (exit {res['exit']}).{tail}",
+                                   terminal="ran")
+            return _term_reply(f"⛔ {res.get('refused', 'could not run it')}")
+        if RE_TERM_DENY.search(req.message):
+            deny_pending("voice" if req.voice else "chat")
+            return _term_reply("👍 Skipped — I won't make that change.",
+                               terminal="denied")
+    if RE_TERM_OPEN.search(req.message):
+        open_terminal()
+        return _term_reply(
+            "🖥 Catbot terminal open — I can run basic commands and pull info "
+            "for you now, nya! Administrative changes will ask your OK first. "
+            f"It closes after {TERMINAL_TIMEOUT_MIN} min idle, or say "
+            "\"catbot close terminal\".", terminal="open")
+    if RE_TERM_CLOSE.search(req.message):
+        close_terminal()
+        return _term_reply("🔒 Catbot terminal closed — no more commands until "
+                           "you open it again.", terminal="closed")
+
+    # code partner mode toggles (check OFF first — its phrases contain ON's)
+    if RE_CODE_OFF.search(req.message):
+        code_mode["on"] = False
+        return _term_reply("🐾 Code partner mode off — back to my everyday "
+                           "local brain. The terminal stays as it was.")
+    if RE_CODE_ON.search(req.message) and not code_mode["on"]:
+        coder = providers.get(CODE_PROVIDER)
+        if not (coder and coder.available()):
+            return _term_reply(f"Mrow — code mode needs the {CODE_PROVIDER} "
+                               "API key in .env and I can't find it.")
+        code_mode["on"] = True
+        open_terminal()
+        brain = "my local coding brain" if CODE_PROVIDER == "ollama" else CODE_MODEL
+        return _term_reply(
+            f"💻 Code partner mode ON! I'm thinking with {brain}, I can "
+            "search the web for current best practices, and my terminal is "
+            "open so I can read your project files. What are we working on, "
+            "nya?", terminal="open")
+
+    provider = providers.get(req.provider)
+    if not provider:
+        return JSONResponse({"error": f"Unknown provider '{req.provider}'"}, 400)
+    if not provider.available():
+        return JSONResponse(
+            {"error": f"{req.provider} needs an API key in .env"}, 400)
+
+    # In code mode, route chat to the coding model with web search regardless
+    # of which everyday provider is selected
+    use_model = req.model
+    if code_mode["on"]:
+        coder = providers.get(CODE_PROVIDER)
+        if coder and coder.available():
+            provider, use_model = coder, CODE_MODEL
+    try:
+        if code_mode["on"] and provider.name == "anthropic":
+            reply = await provider.chat(build_messages(req), model=use_model,
+                                        tools=CODE_SEARCH_TOOLS)
+        else:
+            reply = await provider.chat(build_messages(req), model=use_model)
+
+        # catbot-search blocks: run the searches (free, DuckDuckGo), hand the
+        # results back, and let the model give its real answer. Two rounds max.
+        for _ in range(2):
+            queries = [q.strip() for q in SEARCH_RE.findall(reply)[:3] if q.strip()]
+            if not queries:
+                break
+            chunks = []
+            for q in queries:
+                found = await asyncio.to_thread(run_web_search, q)
+                chunks.append(f"SEARCH RESULTS for '{q}':\n{found}")
+            results = "\n\n".join(chunks)
+            followup = build_messages(req)
+            followup.append({"role": "assistant", "content": reply})
+            followup.append({"role": "user", "content":
+                "[automatic message — web searches executed]\n" + results +
+                "\n\nNow give Anna your actual answer using these results. "
+                "Mention which source the key facts came from. Only emit "
+                "another catbot-search block if something essential is missing."})
+            reply = await provider.chat(followup, model=use_model)
+        reply = SEARCH_RE.sub("", reply).strip()
+
+        # catbot-net blocks: run the Net Map scanner and let the model answer
+        # from the real device list. A cold scan takes ~30s (netmap caches the
+        # result, so follow-up questions come back instantly).
+        for _ in range(2):
+            requests = [q.strip() for q in NET_RE.findall(reply)[:2] if q.strip()]
+            if not requests:
+                break
+            chunks = []
+            for spec in requests:
+                data = await asyncio.to_thread(netmap.run, spec)
+                chunks.append(netmap.as_context(spec, data))
+            followup = build_messages(req)
+            followup.append({"role": "assistant", "content": reply})
+            followup.append({"role": "user", "content":
+                "[automatic message — network scan executed]\n"
+                + "\n\n".join(chunks) +
+                "\n\nNow answer Anna's question using this scan. Talk about "
+                "devices the way a person would, not as raw JSON, and say what "
+                "it means rather than listing every field. If something looks "
+                "genuinely risky, say so plainly and say what to do about it."
+                "\n\nACCURACY — this is a report about Anna's real home, so "
+                "every number and name must come from the JSON above:\n"
+                "- Use the counts exactly as given. Do not estimate or round.\n"
+                "- Only call a device a printer / TV / phone / smart plug if "
+                "its \"type\" or \"name\" field says so. Most home devices come "
+                "back as \"Unknown device\" — call those unidentified, and "
+                "offer to investigate one, rather than guessing what they are.\n"
+                "- Never invent details the scan didn't report (firmware "
+                "versions, owners, locations, brands). If Anna would need "
+                "something the scan doesn't cover, say it isn't visible here."})
+            reply = await provider.chat(followup, model=use_model)
+        reply = NET_RE.sub("", reply).strip()
+    except Exception as e:
+        logger.exception("chat failed")
+        return JSONResponse({"error": f"{req.provider} error: {e}"}, 502)
+
+    memories = store.extract_and_store_memories(reply, source=req.provider)
+    reply = re.sub(r"^\s*REMEMBER:.*$", "", reply, flags=re.MULTILINE).strip()
+    # THINK: lines are Catbot's private reasoning — logged for debugging,
+    # never shown or spoken (see PERSONA "REASONING")
+    thoughts = re.findall(r"^\s*THINK:\s*(.+)$", reply, flags=re.MULTILINE)
+    if thoughts:
+        logger.info(f"catbot thought: {' | '.join(t[:120] for t in thoughts)}")
+        reply = re.sub(r"^\s*THINK:.*$", "", reply, flags=re.MULTILINE).strip()
+    reply = handle_run_blocks(reply, voice=req.voice)   # gated terminal exec
+    reply, published = handle_publish_blocks(reply)
+    if req.voice:
+        # models drift long no matter what the prompt says — hard-cap
+        # spoken replies at 4 sentences to keep the conversation snappy
+        sentences = re.split(r"(?<=[.!?])\s+", reply)
+        if len(sentences) > 4:
+            reply = " ".join(sentences[:4])
+    label = f"{provider.name}:{use_model or provider.default_model}"
+    store.log_conversation(req.message, reply, label)
+    _count_exchange_and_maybe_reflect()   # learning: reflect every N exchanges
+    return {"reply": reply, "provider": provider.name,
+            "model": use_model or provider.default_model,
+            "memories_saved": memories, "published": published}
+
+
+@app.post("/api/council")
+async def council(req: CouncilRequest):
+    """Ask every available provider the same question, then have the judge
+    model compare the answers. The whole session is saved to Obsidian."""
+    active = {n: p for n, p in providers.items() if p.available()}
+    if not active:
+        return JSONResponse({"error": "No providers available"}, 400)
+
+    memory = store.read_memory()
+    system = ("You are one voice in a council of AI models answering the same "
+              "question. Be direct and substantive; a judge will compare answers.")
+    if memory:
+        system += f"\n\n=== SHARED MEMORY ===\n{memory}"
+    base = [{"role": "system", "content": system},
+            {"role": "user", "content": req.prompt}]
+
+    async def ask(name, p):
+        try:
+            return name, await p.chat(base)
+        except Exception as e:
+            return name, f"(error: {e})"
+
+    pairs = await asyncio.gather(*(ask(n, p) for n, p in active.items()))
+    results = {f"{n} ({active[n].default_model})": a for n, a in pairs}
+
+    judge = providers.get(req.judge) if providers.get(req.judge, None) and \
+        providers[req.judge].available() else next(iter(active.values()))
+    answers_block = "\n\n".join(f"### {label}\n{ans}"
+                                for label, ans in results.items())
+    judge_msgs = [
+        {"role": "system", "content":
+         "You are the council judge. Compare the answers: where they agree, "
+         "where they differ, factual errors if any, and which is strongest "
+         "and why. Finish with a short 'best combined answer'."},
+        {"role": "user", "content":
+         f"QUESTION:\n{req.prompt}\n\nANSWERS:\n\n{answers_block}"},
+    ]
+    try:
+        analysis = await judge.chat(judge_msgs)
+    except Exception as e:
+        analysis = f"(judge failed: {e})"
+
+    note = store.save_council(req.prompt, results, analysis)
+    return {"results": results, "analysis": analysis, "obsidian_note": note}
+
+
+# ---------------------------------------------------- background agents
+
+agent_tasks: dict[int, dict] = {}
+_task_seq = 0
+
+AGENT_SYSTEM = """You are a Catbot sub-agent: one focused task, done thoroughly.
+Produce the complete result — a report, list, plan, analysis, or document.
+If the result is a document worth keeping, wrap it in a catbot-publish block:
+```catbot-publish {"filename": "<name>.md", "target": "obsidian"}
+...full document...
+```
+End your reply with one line:
+SUMMARY: <one spoken-aloud sentence describing what you produced>"""
+
+
+async def _run_agent(task_id: int):
+    t = agent_tasks[task_id]
+    provider = providers.get(t["provider"])
+    try:
+        memory = store.read_memory()
+        system = AGENT_SYSTEM + (f"\n\n=== SHARED MEMORY ===\n{memory}" if memory else "")
+        skill = load_skill("doc-chart-generator")
+        if skill:
+            system += f"\n\n=== SKILL ===\n{skill}"
+        reply = await provider.chat(
+            [{"role": "system", "content": system},
+             {"role": "user", "content": t["task"]}],
+            model=t["model"])
+        m = re.search(r"^SUMMARY:\s*(.+)$", reply, re.MULTILINE)
+        summary = m.group(1).strip() if m else "Task finished."
+        reply = re.sub(r"^SUMMARY:.*$", "", reply, flags=re.MULTILINE)
+        reply, published = handle_publish_blocks(reply)
+        # always leave a copy in the vault so nothing is lost
+        if store.enabled and not published:
+            name = re.sub(r"[^\w\s-]", "", t["task"])[:40].strip() or "task"
+            store.publish(f"Task — {name}.md",
+                          f"# Task: {t['task']}\n\n{reply}")
+        t.update(status="done", summary=summary, published=published,
+                 finished_ts=time.time())
+        logger.info(f"Agent task {task_id} done: {summary}")
+    except Exception as e:
+        logger.exception(f"Agent task {task_id} failed")
+        t.update(status="failed", summary=f"Task failed: {e}",
+                 finished_ts=time.time(), error=str(e)[:500])
+
+
+@app.post("/api/task")
+async def create_task(req: TaskRequest):
+    global _task_seq
+    provider = providers.get(req.provider)
+    if not provider or not provider.available():
+        return JSONResponse({"error": f"{req.provider} is not available"}, 400)
+    _task_seq += 1
+    agent_tasks[_task_seq] = {
+        "id": _task_seq, "task": req.task, "provider": req.provider,
+        "model": req.model, "status": "running", "summary": "",
+        "published": [], "announced": False, "error": "",
+        "started": datetime.now().strftime("%H:%M"),
+        "started_ts": time.time(), "finished_ts": None,
+    }
+    asyncio.create_task(_run_agent(_task_seq))
+    return {"task_id": _task_seq, "status": "running"}
+
+
+@app.get("/api/tasks")
+async def list_tasks():
+    return {"tasks": list(agent_tasks.values())}
+
+
+@app.post("/api/tasks/{task_id}/ack")
+async def ack_task(task_id: int):
+    if task_id in agent_tasks:
+        agent_tasks[task_id]["announced"] = True
+    return {"ok": True}
+
+
+# ---- Catbot's art studio: local FLUX images + Wan video ------------------
+import studio as studio_mod
+
+
+@app.post("/api/studio")
+async def studio_task(req: dict):
+    """Queue a local image/video render. GPU fits one job — 409 when busy.
+    Finished jobs are announced by the voice task poll like any mission."""
+    global _task_seq
+    kind = req.get("kind", "image")
+    prompt = (req.get("prompt") or "").strip()
+    if not prompt and not req.get("painting"):
+        return JSONResponse({"error": "empty prompt"}, 400)
+    if studio_mod.busy["job"] is not None:
+        return JSONResponse({"error": "studio busy"}, 409)
+
+    image = None
+    if req.get("painting"):
+        image = studio_mod.find_painting(req["painting"])
+        if image is None:
+            return JSONResponse({"error": "painting not found"}, 404)
+        kind = "video"
+        prompt = prompt or "subtle natural motion, the brushstrokes shimmering gently"
+
+    my_style = bool(req.get("my_style"))
+    full_scale = bool(req.get("full_scale"))
+    _, _, eta = studio_mod.plan(kind, prompt, image, my_style, full_scale)
+
+    _task_seq += 1
+    agent_tasks[_task_seq] = {
+        "id": _task_seq, "task": f"studio {kind}: {prompt[:80]}",
+        "provider": "studio", "model": None, "status": "running",
+        "summary": "", "published": [], "announced": False, "error": "",
+        "started": datetime.now().strftime("%H:%M"),
+        "started_ts": time.time(), "finished_ts": None,
+    }
+    studio_mod.busy["job"] = _task_seq
+    asyncio.create_task(studio_mod.run_job(
+        agent_tasks[_task_seq], kind, prompt, image, my_style, full_scale))
+    return {"task_id": _task_seq, "status": "running", "eta": eta,
+            "source_image": str(image) if image else None}
+
+
+@app.get("/api/look")
+async def get_look():
+    """Current Catbot Studio customization — the 3D cat polls this so edits
+    in the desktop editor restyle the 3D model live."""
+    try:
+        saved = json.loads(LOOK_FILE.read_text(encoding="utf-8"))
+        return {**DEFAULT_LOOK, **saved}
+    except Exception:
+        return dict(DEFAULT_LOOK)
+
+
+@app.post("/api/look")
+async def set_look(look: dict):
+    """Save customization from the 3D cat's in-page 🎨 panel. Only known keys
+    are accepted; unknown junk is dropped so the file can't be polluted."""
+    try:
+        saved = json.loads(LOOK_FILE.read_text(encoding="utf-8"))
+    except Exception:
+        saved = {}
+    clean = {k: v for k, v in look.items() if k in DEFAULT_LOOK}
+    saved.update(clean)
+    LOOK_FILE.write_text(json.dumps(saved, indent=2), encoding="utf-8")
+    return {"ok": True, "look": {**DEFAULT_LOOK, **saved}}
+
+
+@app.post("/api/net")
+async def net_command(req: dict):
+    """Run one Net Map command directly (whitelisted, read-only).
+
+    Same path the chat catbot-net blocks use — handy for the monitor page and
+    for testing the bridge without spending a model call.
+    """
+    data = await asyncio.to_thread(netmap.run, str(req.get("command", "scan")))
+    return JSONResponse(data, 400 if "error" in data else 200)
+
+
+@app.get("/api/net/status")
+async def net_status():
+    ok, why = netmap.available()
+    return {"available": ok, "detail": why, "home": str(netmap.NETMAP_HOME),
+            "commands": sorted(netmap.ALLOWED_COMMANDS)}
+
+
+@app.get("/api/terminal")
+async def terminal_status():
+    open_now = terminal_is_open()
+    return {"open": open_now,
+            "cwd": str(TERMINAL_CWD),
+            "timeout_min": TERMINAL_TIMEOUT_MIN,
+            "opened_at": terminal_state["opened_at"],
+            "pending": terminal_state["pending"],
+            "history": terminal_state["history"][-20:]}
+
+
+@app.get("/api/terminal/feed")
+async def terminal_feed(since: int = 0):
+    """Live feed for the dedicated terminal window — poll with the last seq
+    you've seen to get only new entries."""
+    open_now = terminal_is_open()
+    return {"open": open_now, "cwd": str(TERMINAL_CWD),
+            "pending": terminal_state["pending"],
+            "seq": _term_seq,
+            "entries": [e for e in terminal_state["feed"] if e["seq"] > since]}
+
+
+@app.post("/api/terminal/open")
+async def terminal_open():
+    open_terminal()
+    return {"open": True}
+
+
+@app.post("/api/terminal/close")
+async def terminal_close():
+    close_terminal()
+    return {"open": False}
+
+
+@app.post("/api/terminal/run")
+async def terminal_run(req: dict):
+    """Direct command execution from a terminal window. Gated + classified
+    exactly like the chat catbot-run blocks (view/basic run; admin needs OK)."""
+    return run_command(str(req.get("command", "")), source="manual")
+
+
+@app.post("/api/terminal/approve")
+async def terminal_approve():
+    return approve_pending("anna")
+
+
+@app.post("/api/terminal/deny")
+async def terminal_deny():
+    return deny_pending("anna")
+
+
+@app.get("/api/terminal/theme")
+async def terminal_get_theme():
+    return read_theme()
+
+
+@app.post("/api/terminal/theme")
+async def terminal_set_theme(theme: dict):
+    clean = {k: v for k, v in theme.items() if k in DEFAULT_THEME}
+    merged = {**read_theme(), **clean}
+    THEME_FILE.write_text(json.dumps(merged, indent=2), encoding="utf-8")
+    return merged
+
+
+@app.get("/terminal")
+async def terminal_page():
+    return FileResponse(WEB / "terminal.html")
+
+
+@app.get("/api/voice")
+async def get_voice():
+    """The requested Kokoro voice (catbot_ears polls this and applies it)."""
+    try:
+        return json.loads(VOICE_FILE.read_text(encoding="utf-8"))
+    except Exception:
+        return {"voice": None}
+
+
+@app.post("/api/voice")
+async def set_voice(req: dict):
+    voice = str(req.get("voice", "")).strip()
+    if not voice:
+        return JSONResponse({"error": "no voice given"}, 400)
+    VOICE_FILE.write_text(json.dumps({"voice": voice}), encoding="utf-8")
+    return {"ok": True, "voice": voice}
+
+
+@app.get("/api/memory")
+async def get_memory():
+    return {"memory": store.read_memory(), "enabled": store.enabled}
+
+
+@app.post("/api/memory")
+async def post_memory(req: MemoryRequest):
+    store.add_memory(req.fact, source="anna")
+    return {"ok": True}
+
+
+# --------------------------------------------------- live watch (YouTube)
+
+async def _live_watch_loop():
+    """Poll each configured channel's /live page; when one goes live, queue a
+    notification the desktop pet will announce (and offer to open in a tab)."""
+    global _notify_seq
+    await asyncio.sleep(15)  # let the server settle before the first check
+    async with httpx.AsyncClient(follow_redirects=True, timeout=15) as client:
+        while True:
+            for spec in YT_CHANNELS:
+                try:
+                    info = await check_live(client, spec)
+                    live_status["results"][spec] = {
+                        "live": bool(info),
+                        "title": info["title"] if info else None,
+                        "checked": datetime.now().strftime("%H:%M:%S"),
+                        "error": None,
+                    }
+                    if info and info["video_id"] not in _announced_live:
+                        _announced_live.add(info["video_id"])
+                        _notify_seq += 1
+                        live_notifications[_notify_seq] = {
+                            "id": _notify_seq, "type": "youtube_live",
+                            "channel": info["channel"], "title": info["title"],
+                            "url": info["url"], "video_id": info["video_id"],
+                            "announced": False,
+                        }
+                        live_status["announced"] += 1
+                        logger.info(f"LIVE: {info['channel']} — {info['title']}")
+                except Exception as e:
+                    live_status["results"][spec] = {
+                        "live": None, "title": None,
+                        "checked": datetime.now().strftime("%H:%M:%S"),
+                        "error": str(e)[:200],
+                    }
+                    logger.exception(f"live check failed for {spec}")
+            live_status["last_check"] = datetime.now().strftime("%H:%M:%S")
+            await asyncio.sleep(YT_POLL_MIN * 60)
+
+
+@app.get("/api/notifications")
+async def list_notifications():
+    return {"notifications": [n for n in live_notifications.values()
+                              if not n["announced"]]}
+
+
+@app.post("/api/notifications/{note_id}/ack")
+async def ack_notification(note_id: int):
+    if note_id in live_notifications:
+        live_notifications[note_id]["announced"] = True
+    return {"ok": True}
+
+
+# ------------------------------------------------------ monitor dashboard
+
+@app.post("/api/pet_state")
+async def set_pet_state(req: PetStateReq):
+    """The voice engine reports its state here (asleep / listening / thinking /
+    speaking / error), plus a lip-sync envelope while speaking. The pet polls
+    GET /api/pet_state fast so the mouth + status pill track the voice exactly."""
+    pet_state.update(state=req.state, detail=req.detail,
+                     ts=datetime.now().strftime("%H:%M:%S"))
+    if req.state == "speaking" and req.viseme is not None:
+        pet_state.update(viseme_start=req.viseme_start, viseme=req.viseme,
+                         viseme_ms=req.viseme_ms)
+    elif req.state != "speaking":
+        pet_state.update(viseme_start=None, viseme=None)   # mouth rests
+    return {"ok": True}
+
+
+@app.get("/api/pet_state")
+async def get_pet_state():
+    """Tiny, fast — the pet polls this ~10x/sec so the status pill and mouth
+    animation stay locked to the actual voice (no multi-second monitor lag)."""
+    return {"state": pet_state["state"],
+            "viseme_start": pet_state["viseme_start"],
+            "viseme": pet_state["viseme"],
+            "viseme_ms": pet_state["viseme_ms"],
+            "now": time.time()}
+
+
+@app.get("/api/monitor")
+async def monitor():
+    """One aggregated snapshot for the /monitor dashboard: uptime, providers,
+    pet state, live coroutines, every subagent, and live-watch status."""
+    now = time.time()
+    agents = []
+    for t in sorted(agent_tasks.values(), key=lambda x: x["id"], reverse=True):
+        started = t.get("started_ts")
+        finished = t.get("finished_ts")
+        elapsed = round((finished or now) - started, 1) if started else None
+        agents.append({
+            "id": t["id"], "task": t["task"],
+            "provider": t.get("provider"), "model": t.get("model"),
+            "status": t["status"], "summary": t.get("summary", ""),
+            "error": t.get("error", ""), "elapsed": elapsed,
+            "started": t.get("started"), "published": t.get("published", []),
+        })
+    provs = {n: {"available": p.available(), "default_model": p.default_model}
+             for n, p in providers.items()}
+    try:
+        active = sum(1 for x in asyncio.all_tasks() if not x.done())
+    except Exception:
+        active = None
+    return {
+        "uptime_sec": round(now - START_TIME),
+        "pet": pet_state,
+        "providers": provs,
+        "active_coroutines": active,
+        "agents_running": sum(1 for t in agent_tasks.values()
+                              if t["status"] == "running"),
+        "agents": agents,
+        "learning": learning_status,
+        "terminal": {"open": terminal_is_open(),
+                     "pending": terminal_state["pending"],
+                     "recent": terminal_state["history"][-5:]},
+        "live_watch": live_status,
+        "net_watch": net_watch_status,
+        "notifications_pending": [n for n in live_notifications.values()
+                                  if not n["announced"]],
+    }
+
+
+@app.get("/monitor")
+async def monitor_page():
+    return FileResponse(WEB / "monitor.html")
+
+
+# The desktop pet's plain-HTTP twin is a SECOND uvicorn serving this same app
+# object, so every startup handler fires once per server — which used to start
+# two of every background loop (double YouTube polls, and two 30s network
+# sweeps racing each other, announcing every new device twice). Whichever
+# server boots first owns the loops.
+_watchers_started = threading.Lock()
+
+
+@app.on_event("startup")
+async def _start_live_watch():
+    if not _watchers_started.acquire(blocking=False):
+        logger.info("Background watchers already running — not starting a "
+                    "second copy for the HTTP twin")
+        return
+
+    if YT_CHANNELS:
+        asyncio.create_task(_live_watch_loop())
+        logger.info(f"Live watch: {', '.join(YT_CHANNELS)} "
+                    f"(every {YT_POLL_MIN} min)")
+    else:
+        logger.info("Live watch off (set CATBOT_YT_CHANNELS in .env)")
+
+    ok, why = netmap.available()
+    if NET_WATCH_MIN > 0 and ok:
+        asyncio.create_task(_net_watch_loop())
+        logger.info(f"Network watch: sweeping every {NET_WATCH_MIN} min")
+    elif NET_WATCH_MIN > 0:
+        net_watch_status["last_error"] = why
+        logger.warning(f"Network watch requested but unavailable: {why}")
+    else:
+        logger.info("Network watch off (set CATBOT_NET_WATCH_MIN in .env)")
+
+
+app.mount("/published", StaticFiles(directory=PUBLISH_WEB), name="published")
+app.mount("/", StaticFiles(directory=WEB), name="web")
+
+
+if __name__ == "__main__":
+    import threading
+
+    import uvicorn
+    port = int(os.getenv("CATBOT_PORT", "8800"))
+    cert = ROOT / "certs" / "catbot.crt"
+    key = ROOT / "certs" / "catbot.key"
+    kwargs = {}
+    if cert.exists() and key.exists():
+        kwargs = {"ssl_certfile": str(cert), "ssl_keyfile": str(key)}
+        logger.info("HTTPS on - voice input will work from other devices")
+    if kwargs:
+        # plain-HTTP twin on localhost only — the 3D desktop pet's embedded
+        # WebView2 can't accept the self-signed cert, so it uses this instead
+        http_port = int(os.getenv("CATBOT_HTTP_PORT", str(port + 1)))
+
+        def _http_twin():
+            uvicorn.run(app, host="127.0.0.1", port=http_port,
+                        log_level="warning")
+        threading.Thread(target=_http_twin, daemon=True).start()
+        logger.info(f"HTTP twin for the desktop pet on 127.0.0.1:{http_port}")
+    print(f"\n  =^.^= Catbot is floating at "
+          f"{'https' if kwargs else 'http'}://localhost:{port}\n")
+    uvicorn.run(app, host="0.0.0.0", port=port, **kwargs)

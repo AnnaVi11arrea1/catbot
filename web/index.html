@@ -1,0 +1,646 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+<title>Catbot 🐾</title>
+<link rel="manifest" href="/manifest.json">
+<link rel="icon" type="image/png" href="/icon-192.png">
+<link rel="apple-touch-icon" href="/icon-192.png">
+<meta name="theme-color" content="#0b0e1a">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Catbot">
+<style>
+  :root {
+    --bg: #0b0e1a; --panel: rgba(22, 27, 48, 0.85); --panel-solid: #161b30;
+    --text: #e8eaf6; --dim: #8890b5; --cyan: #8be9fd; --pink: #ff79c6;
+    --purple: #bd93f9; --border: rgba(139, 233, 253, 0.18);
+  }
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  html, body { height: 100%; }
+  body {
+    background: var(--bg); color: var(--text);
+    font-family: 'Segoe UI', system-ui, -apple-system, sans-serif;
+    display: flex; flex-direction: column; overflow: hidden;
+  }
+  /* ---------- starfield ---------- */
+  #stars { position: fixed; inset: 0; z-index: 0; pointer-events: none; }
+  .star { position: absolute; background: #fff; border-radius: 50%;
+          animation: twinkle 3s ease-in-out infinite; }
+  @keyframes twinkle { 0%,100% {opacity:.15} 50% {opacity:.9} }
+
+  /* ---------- header with floating catbot ---------- */
+  header {
+    position: relative; z-index: 2; display: flex; align-items: center;
+    gap: 14px; padding: 10px 16px 6px;
+  }
+  #catbot-svg { width: 92px; height: 76px; animation: floaty 3.6s ease-in-out infinite;
+                filter: drop-shadow(0 6px 14px rgba(189,147,249,.35)); cursor: pointer; }
+  @keyframes floaty { 0%,100% {transform: translateY(0)} 50% {transform: translateY(-9px)} }
+  .blink { animation: blink 4.5s infinite; transform-origin: center; }
+  @keyframes blink { 0%,94%,100% {transform: scaleY(1)} 96% {transform: scaleY(.08)} }
+  .tail { animation: sway 3s ease-in-out infinite; transform-origin: 18px 46px; }
+  @keyframes sway { 0%,100% {transform: rotate(0)} 50% {transform: rotate(14deg)} }
+  .antenna-glow { animation: pulse 2s ease-in-out infinite; }
+  @keyframes pulse { 0%,100% {opacity:.6} 50% {opacity:1} }
+  header h1 { font-size: 1.35em; letter-spacing: 1px; }
+  header h1 span { color: var(--pink); }
+  #tagline { color: var(--dim); font-size: .8em; }
+
+  /* ---------- control bar ---------- */
+  #controls {
+    position: relative; z-index: 2; display: flex; flex-wrap: wrap; gap: 8px;
+    align-items: center; padding: 6px 16px 10px;
+  }
+  select, .chip, button {
+    background: var(--panel); color: var(--text); border: 1px solid var(--border);
+    border-radius: 18px; padding: 7px 13px; font-size: .85em; cursor: pointer;
+  }
+  select:focus, button:focus { outline: 1px solid var(--cyan); }
+  .chip.on { background: rgba(255,121,198,.22); border-color: var(--pink); }
+  .chip[disabled] { opacity: .4; cursor: not-allowed; }
+  #council-toggle.on { background: rgba(189,147,249,.28); border-color: var(--purple); }
+
+  /* ---------- chat ---------- */
+  #chat {
+    position: relative; z-index: 1; flex: 1; overflow-y: auto;
+    padding: 10px 16px; display: flex; flex-direction: column; gap: 10px;
+  }
+  .msg { max-width: 78%; padding: 11px 15px; border-radius: 18px;
+         line-height: 1.5; font-size: .95em; word-wrap: break-word; }
+  .msg.user { align-self: flex-end; background: linear-gradient(135deg,#3d2a63,#57346e);
+              border-bottom-right-radius: 5px; }
+  .msg.bot  { align-self: flex-start; background: var(--panel);
+              border: 1px solid var(--border); border-bottom-left-radius: 5px; }
+  .msg.bot .who { color: var(--cyan); font-size: .72em; letter-spacing: .5px;
+                  margin-bottom: 4px; text-transform: uppercase; }
+  .msg.sys  { align-self: center; color: var(--dim); font-size: .8em;
+              background: none; text-align: center; }
+  .msg code { background: rgba(0,0,0,.35); padding: 1px 5px; border-radius: 4px;
+              font-size: .9em; }
+  .msg pre  { background: rgba(0,0,0,.4); padding: 10px; border-radius: 10px;
+              overflow-x: auto; margin: 8px 0; }
+  .msg a { color: var(--cyan); }
+  .msg h1,.msg h2,.msg h3 { margin: 8px 0 4px; font-size: 1.05em; color: var(--purple); }
+  .msg ul { margin: 4px 0 4px 20px; }
+  .msg table { border-collapse: collapse; margin: 8px 0; }
+  .msg td,.msg th { border: 1px solid var(--border); padding: 4px 9px; font-size:.88em; }
+  .council-card { border-left: 3px solid var(--purple); margin: 8px 0;
+                  padding: 8px 12px; background: rgba(0,0,0,.25); border-radius: 8px; }
+  .council-card .who { color: var(--pink); font-size: .75em; margin-bottom: 4px; }
+  .thinking { display: inline-block; animation: floaty 1s ease-in-out infinite; }
+
+  /* ---------- input bar ---------- */
+  #inputbar {
+    position: relative; z-index: 2; display: flex; gap: 8px; padding: 10px 14px;
+    padding-bottom: max(10px, env(safe-area-inset-bottom));
+    background: var(--panel-solid); border-top: 1px solid var(--border);
+  }
+  #text { flex: 1; background: var(--bg); border: 1px solid var(--border);
+          color: var(--text); border-radius: 22px; padding: 11px 17px;
+          font-size: 1em; }
+  .round { width: 46px; height: 46px; border-radius: 50%; font-size: 1.2em;
+           flex-shrink: 0; display: flex; align-items: center; justify-content: center; }
+  #mic.listening { background: var(--pink); animation: pulse 1s infinite; }
+  #speak.on { background: rgba(139,233,253,.25); border-color: var(--cyan); }
+  #wake.on { background: rgba(255,121,198,.25); border-color: var(--pink); }
+
+  /* ---------- voice states ---------- */
+  body.engaged #catbot-svg { filter: drop-shadow(0 0 20px rgba(139,233,253,.85)); }
+  #voice-status { font-size: .8em; margin-top: 2px; color: var(--cyan); }
+  #voice-status.asleep { color: var(--dim); }
+  #tap-banner {
+    position: fixed; bottom: 78px; left: 50%; transform: translateX(-50%);
+    z-index: 20; background: var(--pink); color: #1a0d18; font-weight: 600;
+    padding: 12px 22px; border-radius: 24px; cursor: pointer; display: none;
+    box-shadow: 0 6px 24px rgba(255,121,198,.5); animation: floaty 2s infinite;
+  }
+
+  /* ---------- memory modal ---------- */
+  #modal { position: fixed; inset: 0; z-index: 10; background: rgba(0,0,0,.65);
+           display: none; align-items: center; justify-content: center; padding: 20px; }
+  #modal.open { display: flex; }
+  #modal .box { background: var(--panel-solid); border: 1px solid var(--border);
+                border-radius: 16px; max-width: 640px; width: 100%; max-height: 80vh;
+                overflow-y: auto; padding: 22px; white-space: pre-wrap;
+                font-size: .88em; line-height: 1.55; }
+
+  /* ---------- Catbot Terminal panel ---------- */
+  #term-chip.live { background: rgba(43,255,213,.2); border-color: #2affd5;
+                    box-shadow: 0 0 10px rgba(43,255,213,.4); }
+  #term-modal { position: fixed; inset: 0; z-index: 10; background: rgba(0,0,0,.65);
+                display: none; align-items: center; justify-content: center; padding: 20px; }
+  #term-modal.open { display: flex; }
+  #term-box { background: var(--panel-solid); border: 1px solid var(--border);
+              border-radius: 16px; max-width: 680px; width: 100%; max-height: 82vh;
+              display: flex; flex-direction: column; padding: 18px; }
+  #term-head { display: flex; align-items: center; gap: 10px; }
+  #term-state { font-size: .78em; font-weight: 700; padding: 2px 9px; border-radius: 10px; }
+  #term-state.open { background: rgba(43,255,213,.22); color: #2affd5; }
+  #term-state.closed { background: rgba(255,85,85,.18); color: #ff7b7b; }
+  #term-toggle { margin-left: auto; background: #2a3152; color: var(--text);
+                 border: 1px solid var(--border); border-radius: 10px;
+                 padding: 4px 14px; cursor: pointer; }
+  #term-note { font-size: .78em; color: var(--dim); margin: 8px 0; line-height: 1.5; }
+  #term-out { flex: 1; min-height: 180px; overflow-y: auto; background: #0b0e1a;
+              border: 1px solid var(--border); border-radius: 10px; padding: 10px;
+              font-family: 'Cascadia Code', Consolas, monospace; font-size: .8em; }
+  .term-line { white-space: pre-wrap; word-break: break-word; margin: 1px 0; }
+  .term-line.cmd { color: #8be9fd; } .term-line.ok { color: #cdd6f4; }
+  .term-line.err { color: #ff7b7b; } .term-line.sys, .term-line.hist { color: var(--dim); }
+  #term-inputbar { display: flex; gap: 8px; margin-top: 10px; }
+  #term-cmd { flex: 1; background: #0b0e1a; color: var(--text);
+              border: 1px solid var(--border); border-radius: 10px; padding: 8px 12px;
+              font-family: 'Cascadia Code', Consolas, monospace; font-size: .85em; }
+  #term-inputbar button { background: #2a3152; color: var(--text);
+              border: 1px solid var(--border); border-radius: 10px;
+              padding: 8px 16px; cursor: pointer; }
+  @media (max-width: 600px) {
+    .msg { max-width: 92%; }
+    #catbot-svg { width: 70px; height: 58px; }
+    header h1 { font-size: 1.1em; }
+  }
+</style>
+</head>
+<body>
+<div id="stars"></div>
+
+<header>
+  <!-- Galactic chunky Catbot -->
+  <svg id="catbot-svg" viewBox="0 0 120 100" onclick="meow()" title="Catbot!">
+    <!-- tail -->
+    <path class="tail" d="M18 62 Q4 58 8 44 Q10 38 16 40 Q12 50 22 54 Z"
+          fill="#9aa0bd" stroke="#7d84a6" stroke-width="2"/>
+    <!-- body -->
+    <ellipse cx="62" cy="60" rx="46" ry="34" fill="#b8bfd8" stroke="#7d84a6" stroke-width="2.5"/>
+    <!-- ears -->
+    <path d="M30 34 L34 16 L48 28 Z" fill="#b8bfd8" stroke="#7d84a6" stroke-width="2.5" stroke-linejoin="round"/>
+    <path d="M94 34 L90 16 L76 28 Z" fill="#b8bfd8" stroke="#7d84a6" stroke-width="2.5" stroke-linejoin="round"/>
+    <path d="M35 30 L36.5 21 L44 27 Z" fill="#ffb3d9"/>
+    <path d="M89 30 L87.5 21 L80 27 Z" fill="#ffb3d9"/>
+    <!-- head stripes -->
+    <path d="M54 27 Q56 33 54 37" stroke="#7d84a6" stroke-width="2.5" fill="none" stroke-linecap="round"/>
+    <path d="M62 26 Q64 32 62 37" stroke="#7d84a6" stroke-width="2.5" fill="none" stroke-linecap="round"/>
+    <path d="M70 27 Q72 33 70 37" stroke="#7d84a6" stroke-width="2.5" fill="none" stroke-linecap="round"/>
+    <!-- back stripes -->
+    <path d="M96 48 Q104 52 105 58" stroke="#7d84a6" stroke-width="2.5" fill="none" stroke-linecap="round"/>
+    <path d="M94 60 Q102 63 103 69" stroke="#7d84a6" stroke-width="2.5" fill="none" stroke-linecap="round"/>
+    <!-- robot antenna -->
+    <line x1="62" y1="16" x2="62" y2="26" stroke="#7d84a6" stroke-width="2.5"/>
+    <circle class="antenna-glow" cx="62" cy="12" r="4.5" fill="#8be9fd"/>
+    <!-- big green cat eyes (blink) -->
+    <g class="blink">
+      <ellipse cx="48" cy="48" rx="5.6" ry="6.4" fill="#3fdc84" stroke="#1f7a49" stroke-width="1"/>
+      <ellipse cx="74" cy="48" rx="5.6" ry="6.4" fill="#3fdc84" stroke="#1f7a49" stroke-width="1"/>
+      <ellipse cx="48" cy="48" rx="2.1" ry="4.6" fill="#2b2f45"/>
+      <ellipse cx="74" cy="48" rx="2.1" ry="4.6" fill="#2b2f45"/>
+      <circle cx="46" cy="45.6" r="1.6" fill="#fff"/>
+      <circle cx="72" cy="45.6" r="1.6" fill="#fff"/>
+    </g>
+    <!-- blush -->
+    <ellipse cx="40" cy="55" rx="5" ry="3" fill="#ffb3d9" opacity=".8"/>
+    <ellipse cx="82" cy="55" rx="5" ry="3" fill="#ffb3d9" opacity=".8"/>
+    <!-- :3 mouth + whiskers -->
+    <path d="M57 55 Q61 59 61 55 Q61 59 65 55" stroke="#2b2f45" stroke-width="2" fill="none" stroke-linecap="round"/>
+    <path d="M28 50 L16 48 M28 55 L17 56" stroke="#7d84a6" stroke-width="1.8" stroke-linecap="round"/>
+    <path d="M94 50 L106 48 M94 55 L105 56" stroke="#7d84a6" stroke-width="1.8" stroke-linecap="round"/>
+    <!-- chest light -->
+    <circle cx="62" cy="72" r="5" fill="#0b0e1a" stroke="#7d84a6" stroke-width="1.8"/>
+    <circle class="antenna-glow" cx="62" cy="72" r="2.4" fill="#ff79c6"/>
+    <!-- paws -->
+    <ellipse cx="46" cy="90" rx="9" ry="5.5" fill="#b8bfd8" stroke="#7d84a6" stroke-width="2"/>
+    <ellipse cx="76" cy="90" rx="9" ry="5.5" fill="#b8bfd8" stroke="#7d84a6" stroke-width="2"/>
+    <!-- sparkles -->
+    <text x="8" y="20" font-size="10" fill="#8be9fd" class="antenna-glow">✦</text>
+    <text x="106" y="14" font-size="8" fill="#ff79c6" class="antenna-glow">✦</text>
+    <text x="112" y="82" font-size="9" fill="#bd93f9" class="antenna-glow">✦</text>
+  </svg>
+  <div>
+    <h1>CAT<span>BOT</span></h1>
+    <div id="tagline">your galactic model harness · <span id="status-line">connecting…</span>
+      · <a href="/catbot3d.html" target="_blank"
+           style="color:#8be9fd;text-decoration:none">🐱 3D Catbot</a></div>
+    <div id="voice-status" class="asleep">🎙 starting voice…</div>
+  </div>
+</header>
+
+<div id="tap-banner" onclick="grantVoice()">👆 tap once to give Catbot your microphone</div>
+
+<div id="controls">
+  <select id="provider" title="Which AI answers"></select>
+  <select id="model" title="Model" style="max-width:170px"></select>
+  <button id="council-toggle" class="chip" title="Ask ALL models at once and compare">🪐 Council</button>
+  <span id="skill-chips"></span>
+  <button class="chip" onclick="openMemory()" title="Shared memory all models see">🧠 Memory</button>
+  <button class="chip" id="term-chip" onclick="openTerminal()" title="Gated shell access — Catbot only runs commands while this is open">🖥 Terminal</button>
+</div>
+
+<div id="chat">
+  <div class="msg sys">✨ Catbot online. Pick a model, or enable 🪐 Council to ask everyone at once.</div>
+</div>
+
+<div id="inputbar">
+  <button id="wake" class="round on" title="Voice on/off — say 'Catbot Engage' to wake, 'Catbot Sleep' to stop">🌙</button>
+  <input id="text" placeholder="Say “Catbot Engage” — or type here… (nya)" autocomplete="off">
+  <button id="mic" class="round" title="Push-to-talk: one spoken question">🎤</button>
+  <button id="speak" class="round on" title="Read replies aloud">🔊</button>
+  <button class="round" onclick="send()" title="Send">🚀</button>
+</div>
+
+<div id="modal" onclick="this.classList.remove('open')">
+  <div class="box" id="memory-box" onclick="event.stopPropagation()"></div>
+</div>
+
+<div id="term-modal" onclick="this.classList.remove('open')">
+  <div class="box" id="term-box" onclick="event.stopPropagation()">
+    <div id="term-head">
+      <b>🖥 Catbot Terminal</b>
+      <span id="term-state" class="closed">closed</span>
+      <button id="term-toggle" onclick="toggleTerminal()">open</button>
+    </div>
+    <p id="term-note">While open, Catbot can run shell commands — from chat, by
+      voice, or typed below. Say <b>“open a catbot terminal”</b> anywhere to grant
+      permission; it auto-closes after 20 min idle. Destructive commands are
+      always refused.</p>
+    <div id="term-out"></div>
+    <div id="term-inputbar">
+      <input id="term-cmd" placeholder="PowerShell command…" autocomplete="off"
+             onkeydown="if(event.key==='Enter')runTermCmd()">
+      <button onclick="runTermCmd()">run</button>
+    </div>
+  </div>
+</div>
+
+<script>
+/* ------------------------------------------------ starfield */
+const starsEl = document.getElementById('stars');
+for (let i = 0; i < 90; i++) {
+  const s = document.createElement('div');
+  s.className = 'star';
+  const size = Math.random() * 2.2 + .6;
+  s.style.cssText = `width:${size}px;height:${size}px;left:${Math.random()*100}%;` +
+    `top:${Math.random()*100}%;animation-delay:${Math.random()*3}s`;
+  starsEl.appendChild(s);
+}
+
+/* ------------------------------------------------ state */
+let status = null, history = [], councilMode = false, activeSkills = new Set();
+const $ = id => document.getElementById(id);
+
+/* ------------------------------------------------ boot */
+async function boot() {
+  try {
+    status = await (await fetch('/api/status')).json();
+  } catch (e) {
+    $('status-line').textContent = 'server unreachable';
+    return;
+  }
+  const sel = $('provider');
+  sel.innerHTML = '';
+  let availCount = 0;
+  for (const [name, info] of Object.entries(status.providers)) {
+    const opt = document.createElement('option');
+    opt.value = name;
+    opt.textContent = info.available ? name : `${name} (needs key)`;
+    opt.disabled = !info.available;
+    if (info.available) availCount++;
+    sel.appendChild(opt);
+  }
+  sel.value = [...sel.options].find(o => !o.disabled)?.value || 'ollama';
+  fillModels();
+  sel.onchange = fillModels;
+
+  const chips = $('skill-chips');
+  chips.innerHTML = '';
+  for (const s of status.skills) {
+    const b = document.createElement('button');
+    b.className = 'chip';
+    b.textContent = '📊 ' + s.id;
+    b.title = s.description;
+    b.onclick = () => {
+      activeSkills.has(s.id) ? activeSkills.delete(s.id) : activeSkills.add(s.id);
+      b.classList.toggle('on');
+    };
+    chips.appendChild(b);
+  }
+  const obs = status.obsidian.enabled ? '🧠 obsidian linked' : '⚠ no vault';
+  $('status-line').textContent = `${availCount} model${availCount===1?'':'s'} ready · ${obs}`;
+}
+function fillModels() {
+  const info = status.providers[$('provider').value] || {};
+  const m = $('model');
+  m.innerHTML = '';
+  for (const name of (info.models || [info.default_model]).filter(Boolean)) {
+    const o = document.createElement('option');
+    o.value = o.textContent = name;
+    m.appendChild(o);
+  }
+  m.value = info.default_model || m.value;
+}
+boot();
+
+/* ------------------------------------------------ chat rendering */
+function md(text) {
+  let h = text.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+  h = h.replace(/```([\s\S]*?)```/g, (_, c) => `<pre>${c.trim()}</pre>`);
+  h = h.replace(/`([^`]+)`/g, '<code>$1</code>');
+  h = h.replace(/^### (.+)$/gm, '<h3>$1</h3>').replace(/^## (.+)$/gm, '<h2>$1</h2>')
+       .replace(/^# (.+)$/gm, '<h1>$1</h1>');
+  h = h.replace(/\*\*([^*]+)\*\*/g, '<b>$1</b>').replace(/\*([^*]+)\*/g, '<i>$1</i>');
+  h = h.replace(/\[([^\]]+)\]\(([^)]+)\)/g, '<a href="$2" target="_blank">$1</a>');
+  h = h.replace(/^- (.+)$/gm, '<li>$1</li>').replace(/(<li>[\s\S]*?<\/li>)/g, '<ul>$1</ul>')
+       .replace(/<\/ul>\s*<ul>/g, '');
+  return h.replace(/\n/g, '<br>');
+}
+function addMsg(cls, html, who) {
+  const div = document.createElement('div');
+  div.className = 'msg ' + cls;
+  div.innerHTML = (who ? `<div class="who">${who}</div>` : '') + html;
+  $('chat').appendChild(div);
+  $('chat').scrollTop = $('chat').scrollHeight;
+  return div;
+}
+
+/* ------------------------------------------------ send */
+async function send(text) {
+  text = (text ?? $('text').value).trim();
+  if (!text) return;
+  $('text').value = '';
+  addMsg('user', md(text));
+  const wait = addMsg('bot', '<span class="thinking">🐾</span> thinking…',
+                      councilMode ? '🪐 council' : $('provider').value);
+  try {
+    if (councilMode) {
+      const r = await fetch('/api/council', {
+        method: 'POST', headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({prompt: text, judge: $('provider').value})
+      });
+      const data = await r.json();
+      if (data.error) throw new Error(data.error);
+      let html = '';
+      for (const [label, ans] of Object.entries(data.results))
+        html += `<div class="council-card"><div class="who">${label}</div>${md(ans)}</div>`;
+      html += `<div class="council-card" style="border-color:var(--cyan)">
+               <div class="who" style="color:var(--cyan)">⚖️ judge's analysis</div>${md(data.analysis)}</div>`;
+      if (data.obsidian_note) html += `<div class="who">💾 saved to Obsidian → Catbot/Council/${data.obsidian_note}</div>`;
+      wait.innerHTML = `<div class="who">🪐 council</div>` + html;
+      speak('The council has answered. ' + data.analysis);
+    } else {
+      const r = await fetch('/api/chat', {
+        method: 'POST', headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({message: text, provider: $('provider').value,
+                              model: $('model').value, history,
+                              skills: [...activeSkills]})
+      });
+      const data = await r.json();
+      if (data.error) throw new Error(data.error);
+      let extra = '';
+      if (data.memories_saved?.length)
+        extra += `<div class="who">🧠 remembered: ${data.memories_saved.join(' · ')}</div>`;
+      wait.innerHTML = `<div class="who">${data.provider} · ${data.model}</div>` +
+                       md(data.reply) + extra;
+      history.push({role: 'user', content: text}, {role: 'assistant', content: data.reply});
+      if (history.length > 24) history = history.slice(-24);
+      speak(data.reply);
+    }
+  } catch (e) {
+    wait.innerHTML = `<div class="who">⚠ error</div>${md(String(e.message || e))}`;
+  }
+  $('chat').scrollTop = $('chat').scrollHeight;
+}
+$('text').addEventListener('keydown', e => { if (e.key === 'Enter') send(); });
+$('council-toggle').onclick = () => {
+  councilMode = !councilMode;
+  $('council-toggle').classList.toggle('on', councilMode);
+  addMsg('sys', councilMode
+    ? '🪐 Council mode ON — every available model answers, then a judge compares.'
+    : 'Council mode off — back to single-model chat.');
+};
+
+/* ================================================ VOICE =============
+   Hands-free state machine:
+     asleep   — mic open, but only listens for the wake phrase
+     engaged  — every utterance is sent to Catbot   ("Catbot Engage")
+     back to asleep with                            ("Catbot Sleep")
+   Recognition pauses while Catbot speaks so he can't hear himself. */
+const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+let rec = null, voiceOn = localStorage.getItem('catbot-voice') !== 'off';
+let engaged = false, busy = false, speaking = false, oneShot = false;
+
+/* speech recognizers mangle "catbot engage" in fun ways — be tolerant
+   (kept in sync with catbot_voice.py, tuned by fuzzing real recognizers) */
+const BOT = "(?:cat|kat|cad|catt|that|can'?t|cap)\\s*-?\\s*(?:\\w{1,3}\\s+)?" +
+            "(?:bottom|bought|boat|both|body|bert|bird|bot|but)";
+const RE_SLEEP  = new RegExp(BOT + '[,!.\\s]*(?:go\\s+to\\s+)?(?:sleep|slee|asleep)', 'i');
+const RE_ENGAGE = new RegExp(BOT + '[,!.\\s]*(?:(?:en\\s*)?(?:engage|gage|gauge|engaged|gaged)d?|wake\\s*up|wake)[,!.\\s]*(.*)', 'i');
+const RE_WAKE_LOOSE = /\b(?:en|in|and|un)?[\s-]*(?:gage|gauge|engage)[ds]?\b|\bwake+\s*(?:up|it)?\b/i;
+
+function voiceStatus() {
+  const el = $('voice-status');
+  if (!SR) { el.textContent = '🎙 voice not supported in this browser'; return; }
+  if (!voiceOn) { el.textContent = '🔇 voice off'; el.className = 'asleep'; }
+  else if (speaking) { el.textContent = '🗣 speaking…'; el.className = ''; }
+  else if (busy) { el.textContent = '💭 thinking…'; el.className = ''; }
+  else if (engaged) { el.textContent = '👂 engaged — just talk! (“Catbot Sleep” to stop)'; el.className = ''; }
+  else { el.textContent = '😴 asleep — say “Catbot Engage”'; el.className = 'asleep'; }
+  document.body.classList.toggle('engaged', engaged && voiceOn);
+  $('wake').classList.toggle('on', voiceOn);
+  $('mic').classList.toggle('listening', engaged && voiceOn && !speaking);
+}
+
+function startListening() {
+  if (!SR || !voiceOn) return;
+  if (rec) { rec.onend = null; try { rec.abort(); } catch(_){} }
+  rec = new SR();
+  rec.lang = 'en-US'; rec.continuous = true; rec.interimResults = false;
+  rec.onresult = e => handleUtterance(e.results[e.results.length - 1][0].transcript.trim());
+  rec.onend = () => {           // browsers stop continuous rec at random — resume
+    if (voiceOn && !speaking) setTimeout(() => { try { rec.start(); } catch(_){} }, 300);
+  };
+  rec.onerror = ev => {
+    if (ev.error === 'not-allowed' || ev.error === 'service-not-allowed') {
+      $('tap-banner').style.display = 'block';
+      if (location.protocol === 'http:' && location.hostname !== 'localhost')
+        addMsg('sys', '🎤 voice needs the https:// address on this device');
+    }
+  };
+  try { rec.start(); $('tap-banner').style.display = 'none'; } catch(_) {}
+  voiceStatus();
+}
+
+function handleUtterance(t) {
+  if (!t) return;
+  if (oneShot) { oneShot = false; sendVoice(t); return; }   // push-to-talk result
+  const sl = RE_SLEEP.test(t);
+  const en = t.match(RE_ENGAGE);
+  if (sl && !en) {
+    if (engaged) { engaged = false; meowScale(); addMsg('sys', '😴 Catbot is going to sleep.');
+                   say('Going to sleep. Say Catbot Engage when you need me, nya~'); }
+    voiceStatus(); return;
+  }
+  if (en) {
+    engaged = true; meowScale();
+    addMsg('sys', '👂 Catbot engaged — just talk. Say “Catbot Sleep” when done.');
+    const rest = (en[1] || '').trim();
+    if (rest && rest.split(/\s+/).length > 1) sendVoice(rest);
+    else say("Catbot engaged! I'm listening, nya!");
+    voiceStatus(); return;
+  }
+  if (engaged && !busy && !speaking) { sendVoice(t); return; }
+  if (!engaged && RE_WAKE_LOOSE.test(t)) {   // asleep: loose wake
+    engaged = true; meowScale();
+    addMsg('sys', '👂 Catbot engaged — just talk. Say “Catbot Sleep” when done.');
+    say("Catbot engaged! I'm listening, nya!");
+    voiceStatus();
+  }
+}
+
+async function sendVoice(text) {
+  busy = true; voiceStatus();
+  try { await send(text); } finally { busy = false; voiceStatus(); }
+}
+
+function grantVoice() { voiceOn = true; localStorage.setItem('catbot-voice', 'on'); startListening(); }
+
+if (SR) {
+  $('wake').onclick = () => {         // 🌙 = master voice switch
+    voiceOn = !voiceOn;
+    localStorage.setItem('catbot-voice', voiceOn ? 'on' : 'off');
+    if (voiceOn) startListening();
+    else { engaged = false; try { rec?.abort(); } catch(_){} speechSynthesis.cancel(); }
+    voiceStatus();
+  };
+  $('mic').onclick = () => {          // 🎤 = push-to-talk single question
+    if (!voiceOn) { grantVoice(); }
+    oneShot = true; engaged = engaged || false;
+    addMsg('sys', '🎤 listening for one question…');
+  };
+  startListening();                    // hands-free from the moment the tab opens
+} else {
+  $('mic').disabled = $('wake').disabled = true;
+  voiceStatus();
+}
+
+/* ---------------- cute voice output ---------------- */
+let speakOn = true, voiceList = [];
+function refreshVoices() { voiceList = speechSynthesis.getVoices(); }
+if (window.speechSynthesis) {
+  refreshVoices();
+  speechSynthesis.onvoiceschanged = refreshVoices;
+}
+/* cutest-first: Ana is a child voice (Edge), then friendly natural voices */
+const CUTE_VOICES = [/\bana\b/i, /maisie/i, /libby/i, /jenny/i, /aria/i, /sonia/i,
+                     /zira/i, /samantha/i, /google\s+us\s+english/i, /female/i];
+function pickVoice() {
+  for (const re of CUTE_VOICES) {
+    const v = voiceList.find(v => re.test(v.name) && v.lang.toLowerCase().startsWith('en'));
+    if (v) return v;
+  }
+  return voiceList.find(v => v.lang.toLowerCase().startsWith('en')) || voiceList[0];
+}
+$('speak').onclick = () => {
+  speakOn = !speakOn;
+  $('speak').classList.toggle('on', speakOn);
+  if (!speakOn) speechSynthesis.cancel();
+};
+function say(text) {                 // speak + pause the mic so he can't hear himself
+  if (!speakOn || !window.speechSynthesis) return;
+  const clean = text.replace(/```[\s\S]*?```/g, ' code block ')
+                    .replace(/[#*`_>\[\]()|]/g, ' ')
+                    .replace(/https?:\/\/\S+/g, ' link ')
+                    .replace(/[\u{1F300}-\u{1FAFF}☀-➿✨🐾]/gu, '').slice(0, 1200);
+  const u = new SpeechSynthesisUtterance(clean);
+  u.pitch = 1.35; u.rate = 1.06;     // small, sweet, robotic-kitten lilt
+  u.voice = pickVoice();
+  speaking = true; voiceStatus();
+  try { rec?.stop(); } catch(_){}
+  u.onend = u.onerror = () => {
+    speaking = false;
+    if (voiceOn) setTimeout(startListening, 250); else voiceStatus();
+  };
+  speechSynthesis.cancel();
+  speechSynthesis.speak(u);
+}
+const speak = say;                   // send() calls speak(reply)
+
+/* ------------------------------------------------ extras */
+function meowScale() {
+  const svg = $('catbot-svg');
+  svg.style.transform = 'scale(1.12)';
+  setTimeout(() => svg.style.transform = '', 180);
+}
+function meow() {
+  meowScale();
+  if (speakOn && window.speechSynthesis) {
+    const u = new SpeechSynthesisUtterance('nya!');
+    u.pitch = 1.8; u.rate = 1.15; u.voice = pickVoice();
+    speechSynthesis.speak(u);
+  }
+}
+async function openMemory() {
+  const data = await (await fetch('/api/memory')).json();
+  $('memory-box').textContent = data.enabled
+    ? (data.memory || '(memory is empty)')
+    : 'Obsidian vault not linked — set OBSIDIAN_VAULT in .env';
+  $('modal').classList.add('open');
+}
+
+/* ------------------------------------------------ Catbot Terminal panel */
+let termOpen = false;
+function paintTermState() {
+  const s = $('term-state'), t = $('term-toggle'), c = $('term-chip');
+  s.textContent = termOpen ? 'OPEN' : 'closed';
+  s.className = termOpen ? 'open' : 'closed';
+  t.textContent = termOpen ? 'close' : 'open';
+  if (c) c.classList.toggle('live', termOpen);   // chip glows while armed
+}
+async function refreshTerm() {
+  try {
+    const d = await (await fetch('/api/terminal')).json();
+    termOpen = d.open;
+    paintTermState();
+    return d;
+  } catch (e) { return null; }
+}
+async function openTerminal() {
+  const d = await refreshTerm();
+  const out = $('term-out');
+  out.innerHTML = '';
+  (d?.history || []).forEach(h => appendTermLine(
+    h.blocked ? `⛔ blocked: ${h.cmd}` : `$ ${h.cmd}  (exit ${h.exit})`, 'hist'));
+  $('term-modal').classList.add('open');
+}
+function appendTermLine(text, cls) {
+  const div = document.createElement('div');
+  div.className = 'term-line ' + (cls || '');
+  div.textContent = text;
+  $('term-out').appendChild(div);
+  $('term-out').scrollTop = $('term-out').scrollHeight;
+}
+async function toggleTerminal() {
+  await fetch('/api/terminal/' + (termOpen ? 'close' : 'open'), { method: 'POST' });
+  await refreshTerm();
+  appendTermLine(termOpen ? '— terminal opened —' : '— terminal closed —', 'sys');
+}
+async function runTermCmd() {
+  const inp = $('term-cmd'); const cmd = inp.value.trim();
+  if (!cmd) return;
+  inp.value = '';
+  appendTermLine('$ ' + cmd, 'cmd');
+  try {
+    const r = await (await fetch('/api/terminal/run', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ command: cmd }) })).json();
+    if (r.ok) appendTermLine(r.output + `\n(exit ${r.exit})`, 'ok');
+    else appendTermLine('⛔ ' + r.refused, 'err');
+  } catch (e) { appendTermLine('⛔ ' + e, 'err'); }
+  refreshTerm();      // a command may have tripped the auto-close timeout
+}
+refreshTerm();
+setInterval(() => { if (document.hidden) return; refreshTerm(); }, 5000);
+// deep link: open the panel directly with #terminal (handy from the pet too)
+if (location.hash === '#terminal') openTerminal();
+</script>
+</body>
+</html>

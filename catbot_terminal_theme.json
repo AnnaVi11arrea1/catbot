@@ -1,0 +1,10 @@
+{
+  "name": "Purple Neon",
+  "bg": "#0a0512",
+  "panel": "#140a24",
+  "fg": "#e9d5ff",
+  "accent": "#b26bff",
+  "neon": "#2affd5",
+  "cmd": "#2affd5",
+  "warn": "#ff7bd5"
+}
