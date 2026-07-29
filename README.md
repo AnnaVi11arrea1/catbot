@@ -1,4 +1,7 @@
-# Catbot 🐱🤖✨
+# Catbot ✨
+
+<img width="388" height="438" alt="Screenshot 2026-07-24 200148" src="https://github.com/user-attachments/assets/0613a656-c8b5-4ba8-8c14-9df4ce9b5f9c" />
+
 
 A galactic robot cat you can talk to from any device — and a harness that
 lets you switch between (or combine) all of your AI models.
