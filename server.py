@@ -49,6 +49,56 @@ SKILLS_DIR = ROOT / "skills"
 PUBLISH_WEB = WEB / "published"
 PUBLISH_WEB.mkdir(exist_ok=True)
 
+# ---- Sentry (error reporting) -------------------------------------------
+# Must be initialized BEFORE FastAPI() so the integration can wrap the app.
+# Off unless SENTRY_DSN is set in .env, so a fresh clone never phones home.
+#
+# Two deliberate departures from Sentry's default onboarding snippet, both
+# because of what Catbot actually is:
+#
+# 1. TRACING IS SAMPLED, AND THE POLLING ENDPOINTS ARE DROPPED ENTIRELY.
+#    His own UI polls constantly — the pet asks /api/pet_state every 100 ms
+#    (~864k requests/day) for lip-sync, plus /api/look, /api/terminal,
+#    /api/tasks and friends. That's ~1M requests/day while he sits idle.
+#    traces_sample_rate=1.0 would bury every real transaction under polling
+#    noise and exhaust a Sentry quota within minutes. Errors are unaffected —
+#    dropping a trace never drops an exception.
+# 2. send_default_pii DEFAULTS TO FALSE. With it on, error reports include
+#    request bodies — and /api/chat bodies are Anna's actual conversations.
+#    The whole point of running Ollama locally is that those stay on this
+#    machine. Set SENTRY_SEND_PII=1 if you want Sentry's documented default.
+SENTRY_DSN = os.getenv("SENTRY_DSN", "").split("#")[0].strip()
+if SENTRY_DSN:
+    import sentry_sdk
+
+    # endpoints polled on a timer by the pet, the terminal window, the
+    # monitor page and the voice daemon — never interesting as traces
+    SENTRY_IGNORE_PATHS = {
+        "/api/pet_state", "/api/monitor", "/api/look", "/api/terminal",
+        "/api/terminal/feed", "/api/terminal/theme", "/api/tasks",
+        "/api/notifications", "/api/net/status", "/api/status", "/api/voice",
+    }
+
+    def _sentry_traces_sampler(ctx):
+        scope = ctx.get("asgi_scope") or {}
+        if scope.get("path", "") in SENTRY_IGNORE_PATHS:
+            return 0.0
+        return float(os.getenv("SENTRY_TRACES_RATE", "0.2") or 0.2)
+
+    sentry_sdk.init(
+        dsn=SENTRY_DSN,
+        send_default_pii=os.getenv("SENTRY_SEND_PII", "0").strip() in ("1", "true", "yes"),
+        enable_logs=True,
+        traces_sampler=_sentry_traces_sampler,
+        # profiling piggybacks on sampled traces; off by default because the
+        # profiler costs CPU on a box that also runs FLUX/Wan renders
+        profile_session_sample_rate=float(os.getenv("SENTRY_PROFILE_RATE", "0") or 0),
+        profile_lifecycle="trace",
+    )
+    logger.info("Sentry enabled (traces sampled, polling endpoints ignored)")
+else:
+    logger.info("Sentry disabled (no SENTRY_DSN in .env)")
+
 app = FastAPI(title="Catbot")
 # the 3D desktop pet runs in its own webview origin — let it reach the API
 app.add_middleware(CORSMiddleware, allow_origins=["*"],
@@ -853,6 +903,17 @@ def build_messages(req: ChatRequest) -> list[dict]:
 @app.get("/")
 async def index():
     return FileResponse(WEB / "index.html")
+
+
+@app.get("/sentry-debug")
+async def sentry_debug():
+    """Deliberately raise, to prove error reporting works end to end.
+    Only mounted while SENTRY_DSN is set — hit it once, confirm the event
+    lands in Sentry, then forget it exists."""
+    if not SENTRY_DSN:
+        return JSONResponse({"error": "Sentry is not configured"}, status_code=404)
+    division_by_zero = 1 / 0        # noqa: F841  (that's the point)
+    return {"unreachable": division_by_zero}
 
 
 @app.get("/api/status")
