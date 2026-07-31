@@ -11,6 +11,7 @@
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <meta name="apple-mobile-web-app-title" content="Catbot">
+<script src="/auth.js"></script>
 <style>
   :root {
     --bg: #0b0e1a; --panel: rgba(22, 27, 48, 0.85); --panel-solid: #161b30;
@@ -234,6 +235,7 @@
   <span id="skill-chips"></span>
   <button class="chip" onclick="openMemory()" title="Shared memory all models see">🧠 Memory</button>
   <button class="chip" id="term-chip" onclick="openTerminal()" title="Gated shell access — Catbot only runs commands while this is open">🖥 Terminal</button>
+  <button class="chip" onclick="location.href='/jobs'" title="Catbot hunts entry-level jobs, apprenticeships & programs every morning at 8">💼 Jobs</button>
 </div>
 
 <div id="chat">

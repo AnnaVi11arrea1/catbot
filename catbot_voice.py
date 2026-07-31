@@ -37,6 +37,10 @@ from dotenv import load_dotenv
 
 load_dotenv(Path(__file__).parent / ".env")
 
+import catbot_metrics as metrics      # noqa: E402  (needs .env loaded first)
+
+metrics.init_process("voice")
+
 logger = logging.getLogger("catbot.voice")
 
 ROOT = Path(__file__).parent
@@ -357,6 +361,10 @@ class VoiceEngine:
         self.pending_confirm: dict | None = None
         self.pending_confirm_ts = 0.0
 
+        # monotonic time Anna stopped talking, for the reply-latency metric —
+        # consumed (and cleared) by the first audio that plays after it
+        self._utter_end: float | None = None
+
         # last voice state reported to the server (for the /monitor dashboard)
         self._reported_state: str | None = None
 
@@ -443,6 +451,18 @@ class VoiceEngine:
                 else:
                     logger.warning("No clearly-live microphone found — "
                                    "Catbot may be deaf until one is plugged in")
+            # Ambient loudness of the mic he settled on. This is the deafness
+            # canary: on 2026-07-18 Windows silently switched the default input
+            # to a virtual device that captured nothing, and the only visible
+            # symptom was Catbot answering gibberish. A gauge near zero here
+            # says "he cannot hear you" before you have to work that out.
+            try:
+                name = sd.query_devices(self.mic_device)["name"] \
+                    if self.mic_device is not None else "system default"
+            except Exception:
+                name = "unknown"
+            metrics.gauge("catbot.mic.ambient_rms", _mic_rms(self.mic_device),
+                          device=str(name)[:60], gain=self.mic_gain)
         except Exception:
             logger.exception("mic sanity scan failed")
 
@@ -624,6 +644,9 @@ class VoiceEngine:
                     gtext = ""
             last_partial, had_speech = "", False
             if text or gtext:
+                # start the reply-latency clock the instant we decide she's
+                # finished — this is the delay she actually feels
+                self._utter_end = time.monotonic()
                 # blocks during the reply (mic muted)
                 self._handle(text, gtext)
 
@@ -677,8 +700,20 @@ class VoiceEngine:
             return
         if not text and not gtext:
             return
-        probes = (text, gtext) if gtext else (text,)
+        # each reading paired with which recognizer produced it — free first, so
+        # when both match the free decode gets the credit (it would have coped
+        # on its own). Don't compare the strings by identity to work that out:
+        # equal strings can be the SAME object, and often are.
+        readings = (("free", text), ("grammar", gtext)) if gtext else (("free", text),)
+        probes = tuple(p for _, p in readings)
         logger.info(f"heard: {text}" + (f"   [grammar: {gtext}]" if gtext else ""))
+        was_asleep = not self.engaged
+        # how often the constrained decoder recognizes a real command vs
+        # hearing conversation it can't represent ("unk") — the hit rate tells
+        # us whether the grammar phrase list is actually earning its CPU
+        metrics.count("catbot.asr.utterance",
+                      grammar=("hit" if gtext
+                               else "unk" if self._grec is not None else "off"))
         # a pending "want me to open it?" answer takes priority over everything
         # (works even while asleep, so a live alert can be answered hands-free)
         if self.pending_confirm and self._resolve_confirm(text):
@@ -694,8 +729,12 @@ class VoiceEngine:
             return
         # free reading first, so "catbot engage, what's the weather" keeps its
         # trailing question (a grammar phrase never carries one)
-        en = next((m for p in probes if (m := RE_ENGAGE.search(p))), None)
-        sl = next((m for p in probes if (m := RE_SLEEP.search(p))), None)
+        en_hit = next(((src, m) for src, p in readings
+                       if (m := RE_ENGAGE.search(p))), None)
+        sl_hit = next(((src, m) for src, p in readings
+                       if (m := RE_SLEEP.search(p))), None)
+        en = en_hit[1] if en_hit else None
+        sl = sl_hit[1] if sl_hit else None
         if sl and not en:
             if self.engaged:
                 self.engaged = False
@@ -704,6 +743,9 @@ class VoiceEngine:
             return
         if en:
             self.engaged = True
+            if was_asleep:
+                metrics.count("catbot.voice.wake",
+                              source=en_hit[0], path="engage")
             rest = (en.group(1) or "").strip()
             if rest and len(rest.split()) > 1:
                 self._route(rest)
@@ -715,14 +757,19 @@ class VoiceEngine:
             # asleep: loose wake matching so a mangled "engage" still works,
             # his bare name alone wakes him, and so does any short
             # ca/ka-initial utterance (far-field manglings of his name)
-            if any(RE_WAKE_LOOSE.search(p) or RE_BOT_ONLY.match(p)
-                   or RE_CA_SHORT.match(p)
-                   or (RE_LEARNED_WAKE and RE_LEARNED_WAKE.search(p))
-                   for p in probes):
+            hit = next((src for src, p in readings
+                        if RE_WAKE_LOOSE.search(p) or RE_BOT_ONLY.match(p)
+                        or RE_CA_SHORT.match(p)
+                        or (RE_LEARNED_WAKE and RE_LEARNED_WAKE.search(p))),
+                       None)
+            if hit is not None:
                 self.engaged = True
+                metrics.count("catbot.voice.wake", source=hit, path="loose")
                 self.say("Catbot engaged! I'm listening!")
                 self._set("engaged")
             else:
+                # every miss is a time she talked to him and got nothing
+                metrics.count("catbot.voice.wake_missed")
                 self._set("asleep", f"heard: “{text}”")
             return
         if text:                     # grammar-only hits have nothing to answer
@@ -891,6 +938,14 @@ class VoiceEngine:
                     self.say("Mrow, the studio door is stuck. Try again?")
                 return
             wait = data.get("eta", "a little while")
+            if data.get("restart"):
+                # image renders close the WHOLE stack (server, me, the pet)
+                # so FLUX gets every byte of VRAM — we'll all be relaunched
+                # when the picture is done, and I announce it on wake-up
+                self.say(f"To the studio! I'm closing up shop so I can put my "
+                         f"whole brain into this one — back in {wait} with "
+                         f"your picture, nya!")
+                return
             self.say(f"To the studio! This will take {wait} — "
                      f"I'll announce it the moment it's ready, nya!")
         except Exception:
@@ -982,6 +1037,17 @@ class VoiceEngine:
                                  f"{n['title']}. Want me to open it?")
                         self.pending_confirm = {"url": n["url"]}
                         self.pending_confirm_ts = time.time()
+                    elif n.get("type") == "creation":
+                        self.say("Nya! I'm back — and your picture is ready! "
+                                 "Want me to pull it up?")
+                        self.pending_confirm = {"file": n["file"]}
+                        self.pending_confirm_ts = time.time()
+                    elif n.get("type") == "creation_failed":
+                        self.say(n.get("message") or
+                                 "Mrow, my painting didn't come out right.")
+                    elif n.get("type") == "jobs":
+                        self.say(n.get("message") or
+                                 "Nya! New job leads are in the Jobs tab!")
                     elif n.get("type") == "network_device":
                         # nothing to open, so no pending_confirm — just tell her
                         self.say(n.get("message") or
@@ -998,11 +1064,15 @@ class VoiceEngine:
         if RE_YES.match(text):
             pc, self.pending_confirm = self.pending_confirm, None
             try:
-                import webbrowser
-                webbrowser.open(pc["url"])
-                self.say("Opening it now!")
+                if pc.get("file"):
+                    os.startfile(pc["file"])       # a finished creation
+                    self.say("Here it is! I hope you love it, nya!")
+                else:
+                    import webbrowser
+                    webbrowser.open(pc["url"])
+                    self.say("Opening it now!")
             except Exception:
-                logger.exception("open live stream failed")
+                logger.exception("open confirm target failed")
                 self.say("Mrow, I couldn't open it.")
             return True
         if RE_NO.match(text):
@@ -1018,6 +1088,7 @@ class VoiceEngine:
     def _ask(self, question: str):
         self.busy = True
         self._set("thinking", question)
+        t_ask = time.monotonic()
         try:
             r = httpx.post(f"{BASE}/api/chat", verify=False, timeout=180.0, json={
                 "message": question,
@@ -1030,12 +1101,19 @@ class VoiceEngine:
             if "error" in data:
                 raise RuntimeError(data["error"])
             reply = data["reply"]
+            # brain round trip, tagged with who actually served it — this is
+            # what settles "is the LLM the bottleneck?" without a stopwatch
+            metrics.dist("catbot.brain.latency",
+                         (time.monotonic() - t_ask) * 1000,
+                         provider=str(data.get("provider") or self.provider),
+                         model=str(data.get("model") or self.model or ""))
             self.history += [{"role": "user", "content": question},
                              {"role": "assistant", "content": reply}]
             self.history = self.history[-24:]
             self.say(reply)
         except Exception as e:
             logger.exception("ask failed")
+            metrics.count("catbot.brain.error", provider=str(self.provider))
             self.say("Mrow... my brain connection hiccuped. Is the server running?")
             self._set("error", str(e))
         finally:
@@ -1082,6 +1160,13 @@ class VoiceEngine:
                         if not first_played.is_set():
                             first_played.set()
                             self._set("speaking", text)
+                            # she-stopped-talking -> first sound out of the
+                            # speakers: the one number that describes how
+                            # responsive he feels
+                            t0, self._utter_end = self._utter_end, None
+                            if t0 is not None:
+                                metrics.dist("catbot.voice.reply_latency",
+                                             (time.monotonic() - t0) * 1000)
                         # report this sentence's mouth envelope + the wall-clock
                         # time the audio will actually start, so the pet's mouth
                         # tracks the voice exactly (indexed by real time)

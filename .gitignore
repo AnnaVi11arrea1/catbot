@@ -26,6 +26,12 @@ catbot_net_known.json
 # Pages Catbot generates at runtime
 web/published/
 
+# Job Scout findings (personal job hunt data)
+jobs.json
+
+# Anna's rendered pictures + render state
+creations/
+
 # ============ Large binaries (not distributable via git) ============
 # Vosk ear models, Kokoro TTS weights — several GB; downloaded separately
 models/

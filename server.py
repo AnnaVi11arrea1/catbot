@@ -11,6 +11,7 @@ Endpoints:
     GET  /api/memory            current shared memory markdown
     POST /api/memory            {fact} -> append to shared memory
 """
+import difflib
 import os
 import re
 import json
@@ -20,7 +21,7 @@ import logging
 import subprocess
 import threading
 from pathlib import Path
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from dotenv import load_dotenv
 
@@ -34,13 +35,28 @@ from pydantic import BaseModel
 
 import httpx
 
+import catbot_metrics as metrics
 from providers import build_providers
 from obsidian_store import ObsidianStore
 from youtube_watch import parse_channels, check_live
 import netmap
 
-logging.basicConfig(level=logging.INFO,
-                    format="%(asctime)s %(name)s %(levelname)s %(message)s")
+# Console stays CALM (warnings only — a scrolling wall of INFO once made the
+# server window look like it was melting down); the full INFO story goes to
+# catbot_server.log instead (gitignored, overwritten each launch).
+_fmt = logging.Formatter("%(asctime)s %(name)s %(levelname)s %(message)s")
+_console = logging.StreamHandler()
+_console.setLevel(logging.WARNING)
+_console.setFormatter(_fmt)
+_file = logging.FileHandler(Path(__file__).parent / "catbot_server.log",
+                            mode="w", encoding="utf-8")
+_file.setLevel(logging.INFO)
+_file.setFormatter(_fmt)
+logging.basicConfig(level=logging.INFO, handlers=[_console, _file])
+# chatty third-party loggers (the job hunt's search client logs every HTTP
+# request at INFO) — warnings only, even in the file
+for _noisy in ("primp", "httpx", "httpcore", "ddgs"):
+    logging.getLogger(_noisy).setLevel(logging.WARNING)
 logger = logging.getLogger("catbot")
 
 ROOT = Path(__file__).parent
@@ -70,6 +86,7 @@ PUBLISH_WEB.mkdir(exist_ok=True)
 SENTRY_DSN = os.getenv("SENTRY_DSN", "").split("#")[0].strip()
 if SENTRY_DSN:
     import sentry_sdk
+    from sentry_sdk.integrations.mcp import MCPIntegration
 
     # endpoints polled on a timer by the pet, the terminal window, the
     # monitor page and the voice daemon — never interesting as traces
@@ -94,8 +111,16 @@ if SENTRY_DSN:
         # profiler costs CPU on a box that also runs FLUX/Wan renders
         profile_session_sample_rate=float(os.getenv("SENTRY_PROFILE_RATE", "0") or 0),
         profile_lifecycle="trace",
+        # MCP monitoring. Inert today — Catbot serves REST, not MCP — but it's
+        # wired and ready, so if he ever exposes his terminal/studio/memory as
+        # MCP tools, every tool call is traced without touching this file.
+        # NOTE: this makes `mcp` a hard import for the server (see
+        # requirements.txt); the integration module raises at IMPORT time when
+        # the package is absent, so it can't be made optional by config alone.
+        integrations=[MCPIntegration()],
     )
-    logger.info("Sentry enabled (traces sampled, polling endpoints ignored)")
+    logger.info("Sentry enabled (traces sampled, polling endpoints ignored, "
+                "MCP monitoring armed)")
 else:
     logger.info("Sentry disabled (no SENTRY_DSN in .env)")
 
@@ -103,6 +128,40 @@ app = FastAPI(title="Catbot")
 # the 3D desktop pet runs in its own webview origin — let it reach the API
 app.add_middleware(CORSMiddleware, allow_origins=["*"],
                    allow_methods=["*"], allow_headers=["*"])
+
+# ---- remote access gate ---------------------------------------------------
+# When the Jetson tunnels catbot.annavillarreal.com to this server, the API
+# is reachable from the whole internet — and /api/chat can open a PowerShell
+# terminal. So: if CATBOT_AUTH_TOKEN is set, every /api call that does NOT
+# come from this machine must present it (Bearer header, ?token=, or cookie —
+# web/auth.js handles that for the browser pages and asks Anna once).
+# Loopback (the pet, the ears, the terminal window) is always exempt, and an
+# unset token keeps today's open-on-LAN behavior.
+CATBOT_AUTH_TOKEN = os.getenv("CATBOT_AUTH_TOKEN", "").strip()
+AUTH_EXEMPT_PATHS = {"/api/client-config"}
+
+
+@app.middleware("http")
+async def _remote_auth_gate(request, call_next):
+    if CATBOT_AUTH_TOKEN and request.url.path.startswith("/api") \
+            and request.url.path not in AUTH_EXEMPT_PATHS:
+        client = request.client.host if request.client else ""
+        if client not in ("127.0.0.1", "::1"):
+            offered = (request.headers.get("authorization", "")
+                       .removeprefix("Bearer").strip()
+                       or request.query_params.get("token", "")
+                       or request.cookies.get("catbot_token", ""))
+            if offered != CATBOT_AUTH_TOKEN:
+                return JSONResponse({"error": "auth required"}, 401)
+    return await call_next(request)
+
+
+@app.get("/api/client-config")
+async def client_config():
+    """Public bootstrap for the web pages: whether a token is needed, and the
+    (write-only, safe-to-expose) Sentry browser DSN if Anna configured one."""
+    return {"auth_required": bool(CATBOT_AUTH_TOKEN),
+            "sentry_browser_dsn": os.getenv("SENTRY_BROWSER_DSN", "").strip()}
 providers = build_providers()
 store = ObsidianStore()
 
@@ -540,9 +599,13 @@ Your only job: notice durable lessons the conversation reveals that are NOT \
 already in memory — preferences, workflows, habits, corrections, decisions, \
 ongoing projects. For each one output a single line:
 REMEMBER: <the lesson, stated plainly>
-Rules: max 5 lines; skip anything already known, trivial, or sensitive \
-(secrets, passwords, health/private matters Anna didn't ask to store). If the \
-conversation teaches nothing new, output exactly: NOTHING NEW"""
+Rules: max 3 lines, and most passes should output NONE. A lesson counts as \
+already known if memory contains the same idea IN ANY WORDING — do not restate, \
+rephrase, generalize, or re-derive an existing memory (that is the #1 failure \
+mode of this process). Only a genuinely NEW fact, or a direct correction of a \
+wrong memory, qualifies. Skip anything trivial, speculative, or sensitive \
+(secrets, passwords, health/private matters Anna didn't ask to store). \
+When in doubt, output exactly: NOTHING NEW"""
 
 
 async def _reflect():
@@ -628,6 +691,13 @@ REMEMBER it, and apply it immediately from your next reply onward
 Never store secrets, passwords, or anything Anna asks you to forget. If she says \
 "forget that" or corrects a memory, REMEMBER the correction explicitly \
 ("Correction: ..." / "Outdated: ...").
+MEMORY IS SILENT. The SHARED MEMORY section is background context for YOU, not \
+material to talk about. Never quote, recite, or restate memory lines in a reply \
+("Anna prefers short answers", "I'll keep it brief like you like") — just APPLY \
+them without comment. Do not announce what you are remembering, do not repeat a \
+preference back to her after the exchange where she stated it, and never narrate \
+your own rules. The ONLY exception: Anna directly asks what you remember or what \
+her preferences are. If she wants something repeated, she will say so.
 
 REASONING — think before you speak:
 For anything non-trivial you may reason privately first. Lines starting with
@@ -693,7 +763,8 @@ VOICE CONVERSATION MODE — these rules override everything above:
   mention the full write-up can go to Obsidian if she asks.
 - Verbal feedback matters MOST here: if Anna corrects you or states a preference
   out loud, confirm in a few words ("got it — shorter answers"), REMEMBER it,
-  and apply it starting with your very next reply."""
+  and apply it starting with your very next reply. Confirm ONCE, in that reply
+  only — never mention the preference again in later replies."""
 
 # ---- code partner mode -------------------------------------------------
 # "catbot code mode" switches the chat brain to the coding model (Claude
@@ -898,6 +969,36 @@ def build_messages(req: ChatRequest) -> list[dict]:
     return messages
 
 
+# Anti-parrot guard: models (llama3.2 especially) love reading the SHARED
+# MEMORY section back at Anna ("Anna prefers short answers, so..."). The
+# persona forbids it, but this is the hard backstop: drop any reply sentence
+# that closely matches a stored memory line — unless Anna actually asked
+# about her memory/preferences, which is the one time reciting is the answer.
+RE_MEMORY_QUESTION = re.compile(
+    r"\b(?:remember|memor(?:y|ies)|what\s+do\s+you\s+know|preferences?|"
+    r"what\s+have\s+you\s+learned|forget)\b", re.I)
+
+
+def strip_memory_parrot(reply: str, user_msg: str) -> str:
+    if RE_MEMORY_QUESTION.search(user_msg):
+        return reply
+    facts = store.memory_facts()
+    if not facts:
+        return reply
+    fact_norms = [re.sub(r"\W+", " ", f.lower()).strip() for f in facts]
+    kept = []
+    for sentence in re.split(r"(?<=[.!?])\s+", reply):
+        norm = re.sub(r"\W+", " ", sentence.lower()).strip()
+        if len(norm) >= 12 and any(
+                difflib.SequenceMatcher(None, norm, fn).ratio() >= 0.75
+                for fn in fact_norms):
+            logger.info(f"anti-parrot dropped: {sentence[:80]}")
+            continue
+        kept.append(sentence)
+    # never blank a reply entirely — better to parrot than to say nothing
+    return " ".join(kept).strip() or reply
+
+
 # -------------------------------------------------------------- endpoints
 
 @app.get("/")
@@ -934,6 +1035,7 @@ async def status():
 
 @app.post("/api/chat")
 async def chat(req: ChatRequest):
+    t_chat = time.monotonic()
     # Terminal permission is a control word — handled in code, before the LLM,
     # so it can never be faked or missed by a model roleplaying.
     def _term_reply(text, **extra):
@@ -1061,6 +1163,8 @@ async def chat(req: ChatRequest):
         reply = NET_RE.sub("", reply).strip()
     except Exception as e:
         logger.exception("chat failed")
+        metrics.count("catbot.chat.requests", outcome="error",
+                      provider=str(req.provider))
         return JSONResponse({"error": f"{req.provider} error: {e}"}, 502)
 
     memories = store.extract_and_store_memories(reply, source=req.provider)
@@ -1071,6 +1175,7 @@ async def chat(req: ChatRequest):
     if thoughts:
         logger.info(f"catbot thought: {' | '.join(t[:120] for t in thoughts)}")
         reply = re.sub(r"^\s*THINK:.*$", "", reply, flags=re.MULTILINE).strip()
+    reply = strip_memory_parrot(reply, req.message)
     reply = handle_run_blocks(reply, voice=req.voice)   # gated terminal exec
     reply, published = handle_publish_blocks(reply)
     if req.voice:
@@ -1082,6 +1187,14 @@ async def chat(req: ChatRequest):
     label = f"{provider.name}:{use_model or provider.default_model}"
     store.log_conversation(req.message, reply, label)
     _count_exchange_and_maybe_reflect()   # learning: reflect every N exchanges
+    # served-request latency, split by who answered and whether it was spoken
+    # (voice replies are hard-capped to 4 sentences, so they're a separate beast)
+    served_model = use_model or provider.default_model
+    metrics.dist("catbot.chat.latency", (time.monotonic() - t_chat) * 1000,
+                 provider=provider.name, model=str(served_model),
+                 voice=bool(req.voice))
+    metrics.count("catbot.chat.requests", outcome="ok",
+                  provider=provider.name, voice=bool(req.voice))
     return {"reply": reply, "provider": provider.name,
             "model": use_model or provider.default_model,
             "memories_saved": memories, "published": published}
@@ -1212,11 +1325,85 @@ async def ack_task(task_id: int):
 # ---- Catbot's art studio: local FLUX images + Wan video ------------------
 import studio as studio_mod
 
+CREATIONS = ROOT / "creations"
+CREATIONS.mkdir(exist_ok=True)
+CREATION_PENDING = CREATIONS / "_pending.json"
+
+
+def _launch_creation_render(prompt: str, my_style: bool) -> None:
+    """Fire the detached shutdown→render→restart orchestrator.
+
+    `cmd /c start` makes the PowerShell orchestrator a grandchild whose
+    parent (cmd) exits immediately — so when the orchestrator runs
+    stop_catbot.ps1 and this server is tree-killed, the orchestrator itself
+    survives (it's no longer in our live process tree)."""
+    args = ["cmd", "/c", "start", "", "/min", "powershell", "-NoProfile",
+            "-ExecutionPolicy", "Bypass",
+            "-File", str(ROOT / "render_creation.ps1"),
+            "-Prompt", prompt]
+    if my_style:
+        args.append("-MyStyle")
+    subprocess.Popen(args, cwd=str(ROOT), close_fds=True,
+                     creationflags=subprocess.DETACHED_PROCESS
+                     | subprocess.CREATE_NEW_PROCESS_GROUP)
+    logger.info(f"Creation render launched (full restart): {prompt[:80]}")
+
+
+def _check_finished_creation():
+    """Server startup: if the orchestrator left a finished (or failed) render
+    behind, turn it into a notification so the voice announces it and offers
+    to pull the picture up."""
+    global _notify_seq
+    if not CREATION_PENDING.exists():
+        return
+    try:
+        data = json.loads(CREATION_PENDING.read_text(encoding="utf-8"))
+    except Exception:
+        logger.exception("unreadable creations/_pending.json — removing")
+        CREATION_PENDING.unlink(missing_ok=True)
+        return
+    status, prompt = data.get("status"), data.get("prompt", "")
+    if status == "rendering":
+        # we were started by hand mid-render (or the orchestrator died);
+        # leave the marker alone so a still-running render can finish it
+        logger.info("A creation render appears to be in progress — leaving "
+                    "_pending.json in place")
+        return
+    _notify_seq += 1
+    if status == "done" and data.get("file") and Path(data["file"]).exists():
+        live_notifications[_notify_seq] = {
+            "id": _notify_seq, "type": "creation",
+            "file": data["file"], "prompt": prompt, "announced": False,
+        }
+        logger.info(f"Finished creation found: {data['file']}")
+    else:
+        live_notifications[_notify_seq] = {
+            "id": _notify_seq, "type": "creation_failed",
+            "message": "Mrow — my painting didn't come out right. "
+                       "The studio log has the details.",
+            "prompt": prompt, "announced": False,
+        }
+        logger.warning(f"Creation render failed: {data.get('error', '?')[:200]}")
+    CREATION_PENDING.unlink(missing_ok=True)
+
+
+@app.get("/api/creations")
+async def list_creations():
+    """Anna's finished pictures, newest first — for the web gallery."""
+    files = sorted(CREATIONS.glob("*.png"),
+                   key=lambda p: p.stat().st_mtime, reverse=True)
+    return {"creations": [
+        {"name": f.name, "url": f"/creations/{f.name}",
+         "created": datetime.fromtimestamp(f.stat().st_mtime)
+         .strftime("%Y-%m-%d %H:%M")} for f in files]}
+
 
 @app.post("/api/studio")
 async def studio_task(req: dict):
     """Queue a local image/video render. GPU fits one job — 409 when busy.
-    Finished jobs are announced by the voice task poll like any mission."""
+    Videos run in-process (Ollama evicted). IMAGES now close the whole
+    Catbot stack for the render — the detached orchestrator restarts us and
+    the startup check announces the finished piece."""
     global _task_seq
     kind = req.get("kind", "image")
     prompt = (req.get("prompt") or "").strip()
@@ -1224,6 +1411,14 @@ async def studio_task(req: dict):
         return JSONResponse({"error": "empty prompt"}, 400)
     if studio_mod.busy["job"] is not None:
         return JSONResponse({"error": "studio busy"}, 409)
+    if CREATION_PENDING.exists():
+        return JSONResponse({"error": "studio busy"}, 409)
+
+    if kind == "image" and not req.get("painting"):
+        my_style = bool(req.get("my_style"))
+        _launch_creation_render(prompt, my_style)
+        return {"status": "restarting", "restart": True,
+                "eta": "a couple of minutes" if my_style else "a minute or two"}
 
     image = None
     if req.get("painting"):
@@ -1250,6 +1445,108 @@ async def studio_task(req: dict):
         agent_tasks[_task_seq], kind, prompt, image, my_style, full_scale))
     return {"task_id": _task_seq, "status": "running", "eta": eta,
             "source_image": str(image) if image else None}
+
+
+# ---- job scout: daily 8am hunt + the Jobs tab ----------------------------
+import jobs as jobs_mod
+
+jobs_status = {"running": False, "last_result": None}
+
+
+def _jobs_chat_fn():
+    """The enrichment brain: prefer free local Ollama, else any provider."""
+    p = providers.get("ollama")
+    if not (p and p.available()):
+        p = next((x for x in providers.values() if x.available()), None)
+    return p.chat if p else None
+
+
+async def _run_job_hunt(announce: bool) -> dict:
+    global _notify_seq
+    if jobs_status["running"]:
+        return {"error": "already running"}
+    jobs_status["running"] = True
+    try:
+        result = await jobs_mod.run_search(chat=_jobs_chat_fn())
+        jobs_status["last_result"] = result
+        if announce and result.get("new"):
+            _notify_seq += 1
+            live_notifications[_notify_seq] = {
+                "id": _notify_seq, "type": "jobs",
+                "message": f"I went job hunting this morning and found "
+                           f"{result['new']} new leads! They're waiting in "
+                           f"the Jobs tab.",
+                "announced": False,
+            }
+        return result
+    except Exception as e:
+        logger.exception("job hunt failed")
+        jobs_status["last_result"] = {"error": str(e)[:200]}
+        return {"error": str(e)[:200]}
+    finally:
+        jobs_status["running"] = False
+
+
+async def _jobs_loop():
+    """Hunt every morning at 8. If the server was off at 8am sharp, catch up —
+    but only during the morning (8:00–noon) and never on the very first
+    activation, so booting catbot at night doesn't kick off a surprise hunt."""
+    await asyncio.sleep(45)   # let providers + the rest of startup settle
+    while True:
+        now = datetime.now()
+        last = jobs_mod.load_jobs()["meta"].get("last_run", "")
+        today8 = now.replace(hour=8, minute=0, second=0, microsecond=0)
+        if last and today8 <= now < today8.replace(hour=12) \
+                and last[:10] < now.strftime("%Y-%m-%d"):
+            logger.info("Job scout: catch-up hunt (missed 8am)")
+            await _run_job_hunt(announce=True)
+            continue                       # recompute the next sleep
+        target = today8 if now < today8 else today8 + timedelta(days=1)
+        wait = (target - now).total_seconds()
+        logger.info(f"Job scout: next hunt at {target:%Y-%m-%d %H:%M} "
+                    f"({wait / 3600:.1f}h)")
+        await asyncio.sleep(max(60, wait))
+        await _run_job_hunt(announce=True)
+
+
+@app.get("/api/jobs")
+async def get_jobs():
+    data = jobs_mod.load_jobs()
+    return {"jobs": [j for j in data["jobs"]],
+            "meta": data["meta"], "running": jobs_status["running"]}
+
+
+@app.post("/api/jobs/search")
+async def jobs_search_now():
+    """The Jobs tab's 'hunt now' button. Runs in the background."""
+    if jobs_status["running"]:
+        return JSONResponse({"error": "hunt already running"}, 409)
+    asyncio.create_task(_run_job_hunt(announce=False))
+    return {"status": "running"}
+
+
+@app.post("/api/jobs/{job_id}/highlight")
+async def jobs_highlight(job_id: str, req: dict):
+    ok = jobs_mod.set_highlight(job_id, bool(req.get("on", True)))
+    return {"ok": ok}
+
+
+@app.delete("/api/jobs/{job_id}")
+async def jobs_delete(job_id: str):
+    return {"ok": jobs_mod.delete_job(job_id)}
+
+
+@app.post("/api/jobs/sync")
+async def jobs_sync(req: dict):
+    """Import endpoint compatible with Anna's Job Seeker browser extension
+    cloud-sync payload ({user_id, jobs: [...]})."""
+    added = jobs_mod.import_jobs(req.get("jobs") or [], source="extension")
+    return {"ok": True, "added": added}
+
+
+@app.get("/jobs")
+async def jobs_page():
+    return FileResponse(WEB / "jobs.html")
 
 
 @app.get("/api/look")
@@ -1536,6 +1833,13 @@ async def _start_live_watch():
                     "second copy for the HTTP twin")
         return
 
+    # a finished shutdown-render? announce it (must be inside this lock so
+    # the HTTP twin doesn't create a duplicate notification)
+    _check_finished_creation()
+
+    asyncio.create_task(_jobs_loop())
+    logger.info("Job scout armed: daily hunt at 8:00")
+
     if YT_CHANNELS:
         asyncio.create_task(_live_watch_loop())
         logger.info(f"Live watch: {', '.join(YT_CHANNELS)} "
@@ -1555,6 +1859,7 @@ async def _start_live_watch():
 
 
 app.mount("/published", StaticFiles(directory=PUBLISH_WEB), name="published")
+app.mount("/creations", StaticFiles(directory=CREATIONS), name="creations")
 app.mount("/", StaticFiles(directory=WEB), name="web")
 
 
@@ -1575,10 +1880,18 @@ if __name__ == "__main__":
         http_port = int(os.getenv("CATBOT_HTTP_PORT", str(port + 1)))
 
         def _http_twin():
+            # log_config=None: uvicorn's default dictConfig CLOSES all
+            # pre-existing handlers (including our file handler) — verified.
+            # None skips that; uvicorn loggers then propagate to root.
             uvicorn.run(app, host="127.0.0.1", port=http_port,
-                        log_level="warning")
+                        log_level="warning", access_log=False, log_config=None)
         threading.Thread(target=_http_twin, daemon=True).start()
         logger.info(f"HTTP twin for the desktop pet on 127.0.0.1:{http_port}")
     print(f"\n  =^.^= Catbot is floating at "
-          f"{'https' if kwargs else 'http'}://localhost:{port}\n")
-    uvicorn.run(app, host="0.0.0.0", port=port, **kwargs)
+          f"{'https' if kwargs else 'http'}://localhost:{port}\n"
+          f"  (console shows warnings only — details in catbot_server.log)\n")
+    # warnings-only console + no per-request access lines (the pet polls
+    # many times a second — access logs made the window scroll like mad).
+    # log_config=None is load-bearing: see the twin above.
+    uvicorn.run(app, host="0.0.0.0", port=port, log_level="warning",
+                access_log=False, log_config=None, **kwargs)

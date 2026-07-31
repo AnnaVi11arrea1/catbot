@@ -1,0 +1,16 @@
+# cloudflared config for the Orin Jetson Nano — relays
+# catbot.annavillarreal.com to the LED Fuzzles PC on the home LAN.
+# Place at ~/.cloudflared/config.yml (or /etc/cloudflared/config.yml).
+# Replace <TUNNEL-UUID> with the id from `cloudflared tunnel create catbot`
+# (or your existing tunnel's id from `cloudflared tunnel list`).
+
+tunnel: <TUNNEL-UUID>
+credentials-file: /home/anna/.cloudflared/<TUNNEL-UUID>.json
+
+ingress:
+  - hostname: catbot.annavillarreal.com
+    service: https://192.168.1.7:8800
+    originRequest:
+      noTLSVerify: true          # catbot's cert is self-signed
+      connectTimeout: 10s
+  - service: http_status:404

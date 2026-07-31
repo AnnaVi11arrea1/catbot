@@ -2,7 +2,8 @@ fastapi
 uvicorn
 httpx
 python-dotenv
-sentry-sdk
+sentry-sdk>=2.44.0          # >=2.44 required for the metrics API
+mcp                         # required by Sentry's MCPIntegration (imported in server.py)
 sounddevice
 vosk
 kokoro-onnx

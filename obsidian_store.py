@@ -14,6 +14,7 @@ Any model can add to Shared Memory by putting lines like
 in its reply — the server extracts them and appends here, so something
 one model learns is visible to all the others on the next message.
 """
+import difflib
 import os
 import re
 import logging
@@ -60,14 +61,40 @@ class ObsidianStore:
             logger.warning(f"read_memory failed: {e}")
             return ""
 
+    def memory_facts(self) -> List[str]:
+        """The stored facts as bare strings (bullet text minus the
+        *(source, stamp)* suffix) — used for dedupe and anti-parrot checks."""
+        if not self.enabled:
+            return []
+        try:
+            text = (self.root / "Shared Memory.md").read_text(encoding="utf-8")
+        except Exception:
+            return []
+        facts = []
+        for line in text.splitlines():
+            m = re.match(r"^\s*-\s+(.*?)(?:\s*\*\([^)]*\)\*)?\s*$", line)
+            if m and m.group(1).strip():
+                facts.append(m.group(1).strip())
+        return facts
+
     def add_memory(self, fact: str, source: str = "unknown") -> bool:
         fact = fact.strip()
         if not self.enabled or not fact:
             return False
-        # Skip facts already in the file (models love repeating themselves)
+        # Skip facts already in the file (models love repeating themselves) —
+        # including PARAPHRASES: llama's reflection loop restates the same
+        # lesson slightly differently every pass ("Anna prefers shorter
+        # answers" / "One-word responses are sufficient..."), and exact-match
+        # dedupe let hundreds of near-clones pile up. Fuzzy-match instead.
         existing = (self.root / "Shared Memory.md").read_text(encoding="utf-8")
         if fact.lower() in existing.lower():
             return False
+        norm = re.sub(r"\W+", " ", fact.lower()).strip()
+        for old in self.memory_facts():
+            old_norm = re.sub(r"\W+", " ", old.lower()).strip()
+            if difflib.SequenceMatcher(None, norm, old_norm).ratio() >= 0.72:
+                logger.info(f"Memory skipped (near-duplicate of: {old[:60]})")
+                return False
         stamp = datetime.now().strftime("%Y-%m-%d %H:%M")
         line = f"- {fact}  *({source}, {stamp})*\n"
         with open(self.root / "Shared Memory.md", "a", encoding="utf-8") as f:
