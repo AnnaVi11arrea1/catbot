@@ -93,12 +93,25 @@ def _save(data: dict) -> None:
 
 
 MAX_RETURNED = 100   # cards the API hands the UI (highlighted always make it)
+MAX_AGE_DAYS = 60    # listings this stale are auto-deleted (⭐ ones are kept)
+
+
+def _fresh(job: dict, cutoff: str) -> bool:
+    """Keep a job if it's recent enough or Anna starred it."""
+    return bool(job.get("highlighted")) or job.get("date_found", "") >= cutoff
+
+
+def _age_cutoff() -> str:
+    from datetime import timedelta
+    return (datetime.now() - timedelta(days=MAX_AGE_DAYS)).strftime("%Y-%m-%d")
 
 
 def load_jobs() -> dict:
     """Public read used by the API. Highlighted first, then newest —
-    capped at MAX_RETURNED so the tab never drowns."""
+    age-filtered and capped at MAX_RETURNED so the tab never drowns."""
     data = _load()
+    cutoff = _age_cutoff()
+    data["jobs"] = [j for j in data["jobs"] if _fresh(j, cutoff)]
     # newest within each highlight group
     data["jobs"].sort(key=lambda j: j.get("date_found", ""), reverse=True)
     data["jobs"].sort(key=lambda j: not j.get("highlighted"))
@@ -237,6 +250,14 @@ async def run_search(chat=None) -> dict:
 
     await _enrich(new_cards, chat)
 
+    # physical prune happens here (daily) — listings older than MAX_AGE_DAYS
+    # are gone for good, except the ones Anna starred
+    cutoff = _age_cutoff()
+    before = len(data["jobs"])
+    data["jobs"] = [j for j in data["jobs"] if _fresh(j, cutoff)]
+    if before - len(data["jobs"]):
+        logger.info(f"Job scout pruned {before - len(data['jobs'])} listing(s) "
+                    f"older than {MAX_AGE_DAYS} days")
     data["jobs"] = new_cards + data["jobs"]
     data["jobs"] = data["jobs"][:400]          # keep the file sane
     data["meta"]["last_run"] = datetime.now().strftime("%Y-%m-%d %H:%M")
