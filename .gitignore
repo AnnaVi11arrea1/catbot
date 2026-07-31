@@ -23,6 +23,9 @@ certs/
 # Devices seen on the home network (names, IPs, MAC addresses)
 catbot_net_known.json
 
+# Hosted instance's Google-login allow-list (personal emails)
+allowed_emails.txt
+
 # Pages Catbot generates at runtime
 web/published/
 

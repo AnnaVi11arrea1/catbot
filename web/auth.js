@@ -23,6 +23,8 @@
     return [input, init];
   }
 
+  let googleMode = false;   // set from /api/client-config below
+
   window.fetch = async function (input, init) {
     const url = typeof input === 'string' ? input : input.url;
     const isApi = url && (url.startsWith('/api') ||
@@ -31,6 +33,11 @@
 
     let [i2, n2] = withToken(input, init);
     let res = await realFetch(i2, n2);
+    if (res.status === 401 && googleMode) {
+      // Google-login mode: a 401 means the session expired — sign in again
+      location.href = '/auth/login';
+      return res;
+    }
     if (res.status === 401) {
       const entered = prompt('🔒 Catbot passphrase? (set as CATBOT_AUTH_TOKEN on the server)');
       if (entered) {
@@ -45,8 +52,9 @@
     return res;
   };
 
-  // optional browser-side Sentry
+  // auth mode + optional browser-side Sentry
   realFetch('/api/client-config').then(r => r.json()).then(cfg => {
+    googleMode = !!cfg.google_auth;
     if (!cfg.sentry_browser_dsn) return;
     const s = document.createElement('script');
     s.src = 'https://browser.sentry-cdn.com/9.42.0/bundle.tracing.min.js';

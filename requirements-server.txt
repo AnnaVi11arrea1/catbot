@@ -1,0 +1,9 @@
+# Trimmed requirements for the hosted web instance (no desktop pet / voice
+# ears / Windows-only pieces — those stay on the Windows desktop install).
+fastapi
+uvicorn[standard]
+httpx
+python-dotenv
+ddgs
+authlib
+itsdangerous

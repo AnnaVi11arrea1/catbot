@@ -32,6 +32,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
+from starlette.middleware.sessions import SessionMiddleware
 
 import httpx
 
@@ -40,6 +41,7 @@ from providers import build_providers
 from obsidian_store import ObsidianStore
 from youtube_watch import parse_channels, check_live
 import netmap
+import auth
 
 # Console stays CALM (warnings only — a scrolling wall of INFO once made the
 # server window look like it was melting down); the full INFO story goes to
@@ -129,21 +131,34 @@ app = FastAPI(title="Catbot")
 app.add_middleware(CORSMiddleware, allow_origins=["*"],
                    allow_methods=["*"], allow_headers=["*"])
 
-# ---- remote access gate ---------------------------------------------------
-# When the Jetson tunnels catbot.annavillarreal.com to this server, the API
-# is reachable from the whole internet — and /api/chat can open a PowerShell
-# terminal. So: if CATBOT_AUTH_TOKEN is set, every /api call that does NOT
-# come from this machine must present it (Bearer header, ?token=, or cookie —
-# web/auth.js handles that for the browser pages and asks Anna once).
-# Loopback (the pet, the ears, the terminal window) is always exempt, and an
-# unset token keeps today's open-on-LAN behavior.
+# ---- access control -------------------------------------------------------
+# Two independent, opt-in gates; the desktop pet/ears/terminal are exempt
+# from both because they call in over loopback.
+#
+# 1. Google sign-in + email allow-list (CATBOT_AUTH_ENABLED=1) — the real
+#    front door for catbot.annavillarreal.com. Middleware order matters:
+#    SessionMiddleware must be OUTERMOST (added last) so request.session
+#    exists by the time AuthMiddleware reads it.
+# 2. CATBOT_AUTH_TOKEN — a simpler bearer-token gate for /api from
+#    non-loopback. Kept as a fallback for when Google auth is off; it is
+#    SKIPPED while Google auth is on (one front door is enough — stacking
+#    both would demand a passphrase on top of a Google login).
+AUTH_ENABLED = bool(os.getenv("CATBOT_AUTH_ENABLED", "0") == "1")
+if AUTH_ENABLED:
+    app.add_middleware(auth.AuthMiddleware)
+    app.add_middleware(SessionMiddleware,
+                       secret_key=os.environ["CATBOT_SESSION_SECRET"],
+                       same_site="lax", https_only=True)
+    auth.register_auth_routes(app)
+
 CATBOT_AUTH_TOKEN = os.getenv("CATBOT_AUTH_TOKEN", "").strip()
 AUTH_EXEMPT_PATHS = {"/api/client-config"}
 
 
 @app.middleware("http")
 async def _remote_auth_gate(request, call_next):
-    if CATBOT_AUTH_TOKEN and request.url.path.startswith("/api") \
+    if CATBOT_AUTH_TOKEN and not AUTH_ENABLED \
+            and request.url.path.startswith("/api") \
             and request.url.path not in AUTH_EXEMPT_PATHS:
         client = request.client.host if request.client else ""
         if client not in ("127.0.0.1", "::1"):
@@ -158,9 +173,10 @@ async def _remote_auth_gate(request, call_next):
 
 @app.get("/api/client-config")
 async def client_config():
-    """Public bootstrap for the web pages: whether a token is needed, and the
+    """Public bootstrap for the web pages: which auth mode is active, and the
     (write-only, safe-to-expose) Sentry browser DSN if Anna configured one."""
-    return {"auth_required": bool(CATBOT_AUTH_TOKEN),
+    return {"auth_required": bool(CATBOT_AUTH_TOKEN and not AUTH_ENABLED),
+            "google_auth": AUTH_ENABLED,
             "sentry_browser_dsn": os.getenv("SENTRY_BROWSER_DSN", "").strip()}
 providers = build_providers()
 store = ObsidianStore()
@@ -194,6 +210,10 @@ VOICE_FILE = ROOT / "catbot_voice_choice.json"
 #  It is genuine shell access when open — powerful by design, which is exactly
 #  why the gate, the timeout, the denylist, and the audit log all exist.
 # ======================================================================
+# Hard kill switch for internet-facing deployments (this hosted instance):
+# shell exec has no business being reachable from anywhere Anna's Google
+# login works from. The Windows desktop install leaves this unset.
+TERMINAL_DISABLED = os.getenv("CATBOT_DISABLE_TERMINAL", "0") == "1"
 TERMINAL_CWD = Path(os.getenv("CATBOT_TERMINAL_CWD", str(ROOT)))
 TERMINAL_TIMEOUT_MIN = int(os.getenv("CATBOT_TERMINAL_TIMEOUT_MIN", "20"))
 TERMINAL_CMD_TIMEOUT = int(os.getenv("CATBOT_TERMINAL_CMD_TIMEOUT", "30"))
@@ -326,6 +346,8 @@ def terminal_is_open() -> bool:
 
 
 def open_terminal():
+    if TERMINAL_DISABLED:
+        return
     terminal_state.update(open=True, opened_at=time.time(),
                           last_activity=time.time())
     _feed("", "system", "opened", f"Catbot terminal open · cwd {TERMINAL_CWD}")
@@ -1057,6 +1079,11 @@ async def chat(req: ChatRequest):
             return _term_reply("👍 Skipped — I won't make that change.",
                                terminal="denied")
     if RE_TERM_OPEN.search(req.message):
+        if TERMINAL_DISABLED:
+            return _term_reply(
+                "🔒 The Catbot terminal is disabled on this hosted instance — "
+                "shell access only runs on your desktop install, nya.",
+                terminal="disabled")
         open_terminal()
         return _term_reply(
             "🖥 Catbot terminal open — I can run basic commands and pull info "
@@ -1079,8 +1106,15 @@ async def chat(req: ChatRequest):
             return _term_reply(f"Mrow — code mode needs the {CODE_PROVIDER} "
                                "API key in .env and I can't find it.")
         code_mode["on"] = True
-        open_terminal()
+        if not TERMINAL_DISABLED:
+            open_terminal()
         brain = "my local coding brain" if CODE_PROVIDER == "ollama" else CODE_MODEL
+        if TERMINAL_DISABLED:
+            return _term_reply(
+                f"💻 Code partner mode ON! I'm thinking with {brain}, and I can "
+                "search the web for current best practices — but shell access "
+                "is disabled on this hosted instance, so I can't read project "
+                "files here. What are we working on, nya?", terminal="disabled")
         return _term_reply(
             f"💻 Code partner mode ON! I'm thinking with {brain}, I can "
             "search the web for current best practices, and my terminal is "
@@ -1616,6 +1650,10 @@ async def terminal_feed(since: int = 0):
 
 @app.post("/api/terminal/open")
 async def terminal_open():
+    if TERMINAL_DISABLED:
+        return JSONResponse(
+            {"open": False, "error": "terminal disabled on this hosted instance"},
+            403)
     open_terminal()
     return {"open": True}
 
