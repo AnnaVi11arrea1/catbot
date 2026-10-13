@@ -890,19 +890,48 @@ CODE PARTNER MODE — active. You are pair-programming with Anna:
 
 # ---------------------------------------------------------------- skills
 
+def _skill_dirs():
+    """Where skill .md files live: the repo's skills/ dir, plus the vault's
+    Catbot/Skills folder when the Obsidian vault is present (so Anna can drop
+    a skill note in Obsidian and Catbot picks it up — no redeploy). The repo
+    dir is listed first, so on a name clash the bundled skill wins."""
+    dirs = [SKILLS_DIR]
+    if store.enabled and store.root:
+        dirs.append(store.root / "Skills")
+    return dirs
+
+
+def _skill_files() -> dict[str, "Path"]:
+    """Map skill id (the file's stem) -> path, across every skill dir. A stem
+    already seen is kept, so the repo's skills/ takes priority over the vault."""
+    found: dict[str, Path] = {}
+    for d in _skill_dirs():
+        if not d.exists():
+            continue
+        for f in sorted(d.glob("*.md")):
+            found.setdefault(f.stem, f)
+    return found
+
+
 def list_skills():
     skills = []
-    for f in sorted(SKILLS_DIR.glob("*.md")):
-        first = f.read_text(encoding="utf-8").splitlines()
+    for skill_id, f in sorted(_skill_files().items()):
+        try:
+            first = f.read_text(encoding="utf-8").splitlines()
+        except Exception:
+            continue
         desc = next((l.removeprefix("> ").strip() for l in first[:6]
                      if l.startswith("> ")), "")
-        skills.append({"id": f.stem, "description": desc})
+        skills.append({"id": skill_id, "description": desc})
     return skills
 
 
 def load_skill(skill_id: str) -> str:
-    path = SKILLS_DIR / f"{skill_id}.md"
-    return path.read_text(encoding="utf-8") if path.exists() else ""
+    path = _skill_files().get(skill_id)
+    try:
+        return path.read_text(encoding="utf-8") if path else ""
+    except Exception:
+        return ""
 
 
 # ------------------------------------------------- publish-block handling
