@@ -268,13 +268,19 @@ SENTENCE_SPLIT = re.compile(r"(?<=[.!?])\s+")
 
 def _mic_rms(device) -> float:
     """Ambient RMS of a capture device (~1.2s). A live room mic reads well
-    above 10; virtual routing devices read near-zero or faint hiss."""
+    above 10; virtual routing devices read near-zero or faint hiss.
+    Bluetooth hands-free mics deliver NOTHING for ~1.5-2s after opening while
+    the SCO link wakes, so wait (up to 4s) for audio to start before timing."""
     try:
         buf = []
         def cb(indata, n, t, s): buf.append(bytes(indata))
         with sd.RawInputStream(samplerate=SAMPLE_RATE, blocksize=2000,
                                dtype="int16", channels=1, device=device,
                                callback=cb):
+            deadline = time.monotonic() + 4.0
+            while not buf and time.monotonic() < deadline:
+                time.sleep(0.05)
+            buf.clear()   # the first block can be the link's warm-up zeros
             time.sleep(1.2)
         x = np.frombuffer(b"".join(buf), dtype=np.int16).astype(np.float32)
         return 0.0 if len(x) == 0 else float(np.sqrt((x ** 2).mean()))
@@ -293,6 +299,7 @@ VIRTUAL_MIC_HINTS = ("sonar", "voicemod", "virtual", "stereo mix",
                      "sound mapper", "primary sound", "line in",
                      "intelligo", "stream", "wave out")
 MIC_LIVE_RMS = 10.0  # below this, assume the device isn't a real live mic
+PREF_MIC_LIVE_RMS = 1.0  # bar for a CATBOT_MIC preference: anything not dead
 
 
 VISEME_FRAME_MS = 45          # mouth-envelope resolution (~22 fps of "openness")
@@ -393,6 +400,7 @@ class VoiceEngine:
                 g = 1.0
             prefs.append((name.replace("-", "").replace(" ", ""), g))
         self._mic_prefs = prefs
+        preferred_ok = False   # a CATBOT_MIC preference passed its check
         if prefs:
             try:
                 devices = list(enumerate(sd.query_devices()))
@@ -406,12 +414,16 @@ class VoiceEngine:
                         continue
                     # A Bluetooth headset that's powered OFF still enumerates —
                     # verify the device actually captures sound before using it
+                    # She named this mic, so only reject true digital silence
+                    # (a powered-off headset) — a close-talk noise-cancelling
+                    # headset reads ~4 in a quiet room, under MIC_LIVE_RMS.
                     r = _mic_rms(cand[0])
-                    if r < MIC_LIVE_RMS:
+                    if r < PREF_MIC_LIVE_RMS:
                         logger.info(f"Preferred mic '{cand[1]}' is silent "
                                     f"(RMS {r:.1f}) — trying next preference")
                         continue
                     self.mic_device, self.mic_gain = cand[0], gain
+                    preferred_ok = True
                     logger.info(f"Using microphone: {cand[1]} "
                                 f"(gain {gain:g}x, ambient RMS {r:.1f})")
                     break
@@ -424,7 +436,7 @@ class VoiceEngine:
         # real input devices and adopt the liveliest one.
         try:
             current = _mic_rms(self.mic_device)
-            if current < MIC_LIVE_RMS:
+            if current < MIC_LIVE_RMS and not preferred_ok:
                 logger.warning(f"Mic sounds dead (ambient RMS {current:.1f}) — "
                                f"scanning for a live microphone")
                 best, best_rms = None, current
@@ -1172,8 +1184,19 @@ class VoiceEngine:
                         # tracks the voice exactly (indexed by real time)
                         env = speech_envelope(samples, sr)
                         self._report_viseme(time.time() + MOUTH_OFFSET, env)
-                        sd.play(samples, sr, device=self._pick_output_device())
-                        sd.wait()   # hush() calls sd.stop(), releasing this
+                        dev = self._pick_output_device()
+                        try:
+                            t_play = time.monotonic()
+                            sd.play(samples, sr, device=dev)
+                            sd.wait()   # hush() calls sd.stop(), releasing this
+                            logger.info(f"spoke {len(samples) / sr:.1f}s of audio "
+                                        f"on device {dev} in "
+                                        f"{time.monotonic() - t_play:.1f}s")
+                        except Exception:
+                            # this thread used to die silently here — he'd
+                            # "answer" with no sound and no trace in pet.log
+                            logger.exception(f"playback failed on device {dev}")
+                            return
 
                 worker = threading.Thread(target=player, daemon=True)
                 worker.start()

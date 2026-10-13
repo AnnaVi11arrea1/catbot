@@ -194,6 +194,26 @@ DEFAULT_LOOK = {"fur": "#b8bfd8", "eye": "#3fdc84", "width": 1.0, "height": 1.0,
 # died with the tkinter pet — this is its server-mediated replacement)
 VOICE_FILE = ROOT / "catbot_voice_choice.json"
 
+# which brain answers SPOKEN questions — switched from the pet's right-click
+# "Brain" menu. "default" = whatever catbot_ears sends (VOICE_PROVIDER /
+# VOICE_MODEL in .env); anything else overrides it server-side in /api/chat,
+# so a switch applies on the very next question without restarting the ears.
+BRAIN_FILE = ROOT / "catbot_brain_choice.json"
+BRAINS = {
+    "default": None,
+    "qwythos": {"label": "Qwythos 9B (reasoning)", "provider": "ollama",
+                "model": os.getenv("QWYTHOS_MODEL",
+                    "hf.co/empero-ai/Qwythos-9B-Claude-Mythos-5-1M-GGUF:Q5_K_M")},
+}
+
+
+def current_brain() -> str:
+    try:
+        name = json.loads(BRAIN_FILE.read_text(encoding="utf-8")).get("brain")
+        return name if name in BRAINS else "default"
+    except Exception:
+        return "default"
+
 # ======================================================================
 #  Catbot Terminal — gated shell access
 # ----------------------------------------------------------------------
@@ -1121,6 +1141,12 @@ async def chat(req: ChatRequest):
             "open so I can read your project files. What are we working on, "
             "nya?", terminal="open")
 
+    # the pet's Brain menu overrides which model answers spoken questions
+    # (code mode below still wins over it)
+    brain = BRAINS.get(current_brain()) if req.voice else None
+    if brain:
+        req.provider, req.model = brain["provider"], brain["model"]
+
     provider = providers.get(req.provider)
     if not provider:
         return JSONResponse({"error": f"Unknown provider '{req.provider}'"}, 400)
@@ -1715,6 +1741,23 @@ async def set_voice(req: dict):
         return JSONResponse({"error": "no voice given"}, 400)
     VOICE_FILE.write_text(json.dumps({"voice": voice}), encoding="utf-8")
     return {"ok": True, "voice": voice}
+
+
+@app.get("/api/brain")
+async def get_brain():
+    """The voice brain the pet's Brain menu selected, plus the choices."""
+    return {"brain": current_brain(),
+            "choices": {k: (v["label"] if v else "Default (.env voice model)")
+                        for k, v in BRAINS.items()}}
+
+
+@app.post("/api/brain")
+async def set_brain(req: dict):
+    brain = str(req.get("brain", "")).strip()
+    if brain not in BRAINS:
+        return JSONResponse({"error": f"unknown brain '{brain}'"}, 400)
+    BRAIN_FILE.write_text(json.dumps({"brain": brain}), encoding="utf-8")
+    return {"ok": True, "brain": brain}
 
 
 @app.get("/api/memory")

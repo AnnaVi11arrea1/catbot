@@ -79,7 +79,22 @@ async function createWindow() {
   const act = (name) =>
     win.webContents.executeJavaScript(`window.catbotActions?.${name}?.()`)
        .catch(() => {});
-  win.webContents.on('context-menu', () => {
+  win.webContents.on('context-menu', async () => {
+    // Brain switch: radio items mirroring GET /api/brain (picks which model
+    // answers spoken questions; the server applies it on the next question)
+    let brainItems = [{ label: '(server offline)', enabled: false }];
+    try {
+      const r = await fetch(`http://127.0.0.1:${HTTP_PORT}/api/brain`,
+                            { signal: AbortSignal.timeout(1500) });
+      const { brain, choices } = await r.json();
+      brainItems = Object.entries(choices).map(([key, label]) => ({
+        label, type: 'radio', checked: key === brain,
+        click: () => fetch(`http://127.0.0.1:${HTTP_PORT}/api/brain`, {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ brain: key }),
+        }).catch(() => {}),
+      }));
+    } catch {}
     Menu.buildFromTemplate([
       { label: '💬 Open Catbot chat', click: () => shell.openExternal(CHAT_URL) },
       { type: 'separator' },
@@ -88,6 +103,7 @@ async function createWindow() {
       { label: '💥 Smash a rock', click: () => act('smash') },
       { type: 'separator' },
       { label: '🎨 Customize Catbot (look + voice)', click: () => act('customize') },
+      { label: '🧠 Brain (voice model)', submenu: brainItems },
       { label: '🖥 Catbot terminal (say "open a catbot terminal")',
         click: () => shell.openExternal(CHAT_URL + '/#terminal') },
       { type: 'separator' },
