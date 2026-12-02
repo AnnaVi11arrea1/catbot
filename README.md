@@ -107,6 +107,49 @@ a belly power core, and galaxy eyes. Fully procedural Three.js
 * The server also opens a plain-HTTP twin on `127.0.0.1:8801` just for the
   pet window (the embedded browser refuses the self-signed HTTPS cert).
 
+### Blender appearance editing
+
+Open `art\catbot-appearance.blend` for an independent, editable snapshot of
+the current cat and saved look. Textures are packed into the file; the
+intermediate model is `art\catbot-current.glb`.
+
+The body, head, front limbs, hind haunches/paws, armor, and tail segments
+have named objects. Hide the **Fur Shells - Hide for Modeling** collection
+while editing the underlying meshes. The hindquarters are still the
+original rounded haunches and separate paws: no skeleton, skin weights,
+or walking animation has been added.
+
+This is an authoring copy, not the desktop pet's live asset. Blender edits
+do not update `web\catbot3d.html`; using a redesigned/rigged model in the
+pet will require an export and runtime-loading integration. Procedural
+animation, scene effects, and environment reflections are not included,
+so Blender's preview lighting can differ from the pet.
+
+#### Kitten donor rig (local reference)
+
+**For installed Blender 5.2:** run
+`art\reference\Open-Kitten-Modern.bat`. This opens
+`kitten-modern-5.2.blend`, a fresh scene imported from the user's
+`kitten-transfer.glb`. It retains the weighted 167-bone skeleton and three
+animation actions, without the incompatible legacy particle data. Direct
+bone posing works, but glTF does not retain the original IK constraints,
+drivers, or custom controller shapes; those controls need rebuilding.
+The incompatible native files, their old launcher, and the portable Blender
+copies have been removed. Keep using the modern launcher above rather than
+downloading the legacy native kitten again.
+
+Select the armature and switch to **Pose Mode** for direct bone posing;
+select the skinned `kitten body` mesh and use **Edit Mode** for shaping.
+The donor has not been merged into Catbot.
+
+Source: Blendkit Community's **kitten**, asset base ID
+`67f55944-a088-48de-8a60-6132547cbf75`. It uses the
+[Blendkit Royalty Free license](https://www.blendkit.com/docs/licenses/),
+not CC0. Modification is permitted, but the model must not be resold as a
+standalone asset, even modified. Keep the donor files local; `art/reference/`
+is excluded from Git, and distribution of any derived Catbot assets needs
+to respect the license.
+
 Then open:
 
 | Device | URL |

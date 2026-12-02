@@ -46,6 +46,10 @@ models/
 
 # Third-party donor models are local authoring references, not source assets.
 art/reference/
+# Blendkit kitten download (license forbids redistribution) and Blender
+# auto-backups
+art/assets/
+*.blend1
 
 # ============ Dependencies & build output ============
 venv/
@@ -65,3 +69,6 @@ dist/
 Thumbs.db
 desktop.ini
 .DS_Store
+
+# Which brain the pet uses (runtime setting)
+catbot_brain_choice.json
