@@ -1,10 +1,11 @@
 """
-Catbot's job scout — a daily hunt for entry-level programming work.
+Catbot's job scout — a daily hunt for entry-level tech work.
 
-Every morning at 8 the server sweeps the live web (DuckDuckGo, same free
-`ddgs` path as catbot-search) for entry-level developer jobs, apprenticeships,
-and opportunity programs — remote/hybrid first, plus programs specifically
-for women, low-income, and minority folks in tech. Results become cards in
+Every morning at 8 (or on startup if the last hunt is 20h+ old) the server
+pulls REAL, DATED listings from job feeds (job_sources.py: Dice, Remotive,
+RemoteOK, Himalayas, Jobicy) for Anna's target roles, plus a small DuckDuckGo
+sweep for apprenticeships / opportunity programs (women, low-income, and
+minority folks in tech) that never show up on job boards. Results become cards in
 jobs.json that the Jobs tab (web/jobs.html) renders: search, highlight ⭐,
 delete ✕. Deleting remembers the URL so the same listing never comes back.
 
@@ -27,10 +28,11 @@ logger = logging.getLogger("catbot.jobs")
 ROOT = Path(__file__).parent
 JOBS_FILE = ROOT / "jobs.json"
 
-# What Catbot hunts for. Year is pinned at call time so listings stay fresh.
+import job_sources
+
+# DuckDuckGo is only used for PROGRAMS now (apprenticeships, fellowships,
+# grants) — real jobs come from the dated feeds in job_sources.py.
 SEARCH_QUERIES = [
-    "entry level software developer jobs remote {year} apply",
-    "junior web developer jobs remote OR hybrid {year}",
     "software developer apprenticeship united states {year} apply",
     "web developer apprenticeship program USA {year} paid",
     "entry level programmer no experience remote {year}",
@@ -38,8 +40,8 @@ SEARCH_QUERIES = [
     "coding program for minorities underrepresented in tech {year} paid",
     "paid tech training program low income {year} stipend",
     "women in tech scholarship grant program developers {year}",
-    "IT support / QA tester entry level remote jobs {year}",
 ]
+MAX_NEW_PER_RUN = 80   # a hunt adds at most this many cards
 
 # Aggregator front doors that aren't a specific listing — still useful, but
 # labeled so the UI can show them as "job board" rather than one position.
@@ -92,13 +94,19 @@ def _save(data: dict) -> None:
                          encoding="utf-8")
 
 
-MAX_RETURNED = 100   # cards the API hands the UI (highlighted always make it)
-MAX_AGE_DAYS = 60    # listings this stale are auto-deleted (⭐ ones are kept)
+MAX_RETURNED = 250   # cards the API hands the UI (highlighted always make it)
+MAX_AGE_DAYS = 30    # listings this stale are auto-deleted (⭐ ones are kept)
+
+
+def _age_key(job: dict) -> str:
+    """How old a listing is: its POSTED date when the source gave one, else
+    the day Catbot found it (undated program pages)."""
+    return job.get("posted") or job.get("date_found", "")
 
 
 def _fresh(job: dict, cutoff: str) -> bool:
     """Keep a job if it's recent enough or Anna starred it."""
-    return bool(job.get("highlighted")) or job.get("date_found", "") >= cutoff
+    return bool(job.get("highlighted")) or _age_key(job) >= cutoff
 
 
 def _age_cutoff() -> str:
@@ -113,7 +121,7 @@ def load_jobs() -> dict:
     cutoff = _age_cutoff()
     data["jobs"] = [j for j in data["jobs"] if _fresh(j, cutoff)]
     # newest within each highlight group
-    data["jobs"].sort(key=lambda j: j.get("date_found", ""), reverse=True)
+    data["jobs"].sort(key=_age_key, reverse=True)
     data["jobs"].sort(key=lambda j: not j.get("highlighted"))
     data["jobs"] = data["jobs"][:MAX_RETURNED]
     return data
@@ -212,13 +220,74 @@ async def _enrich(cards: list[dict], chat) -> None:
         logger.warning(f"job enrichment skipped: {e}")
 
 
-async def run_search(chat=None) -> dict:
+def get_job(job_id: str) -> dict | None:
+    return next((j for j in _load()["jobs"] if j["id"] == job_id), None)
+
+
+def update_job(job_id: str, **fields) -> None:
+    data = _load()
+    for j in data["jobs"]:
+        if j["id"] == job_id:
+            j.update(fields)
+            _save(data)
+            return
+
+
+def _feed_card(r: dict) -> dict:
+    text = f"{r['title']} {r.get('snippet', '')}"
+    return {
+        "id": _job_id(r["url"]), "title": r["title"], "org": r.get("org", ""),
+        "location": r.get("location", ""), "type": _classify_type(r["title"])
+        if re.search(r"apprentic|intern", r["title"], re.I) else "job",
+        "mode": r.get("mode") or _classify_mode(text), "url": r["url"],
+        "snippet": r.get("snippet", ""), "description": r.get("description", ""),
+        "contact": "", "query": r.get("query", ""),
+        "date_found": datetime.now().strftime("%Y-%m-%d"),
+        "posted": r.get("posted", ""), "highlighted": False, "board": False,
+        "source": r.get("source", ""), "salary": r.get("salary", ""),
+        "easy_apply": bool(r.get("easy_apply")),
+        "employment": r.get("employment", ""),
+    }
+
+
+async def run_search(chat=None, targets: list[str] | None = None) -> dict:
     """One full hunt. `chat` is an optional async messages->reply callable
     for the enrichment pass. Returns {"new": n, "total": t}."""
     data = _load()
     known = {j["url"] for j in data["jobs"]} | set(data["deleted_urls"])
+    known_titles = {(j["title"].lower(), j.get("org", "").lower())
+                    for j in data["jobs"]}
     year = datetime.now().year
     new_cards = []
+
+    # 1) real dated listings from the job feeds (blocking HTTP → thread)
+    try:
+        rows = await asyncio.to_thread(job_sources.hunt, targets, MAX_AGE_DAYS)
+    except Exception as e:
+        logger.warning(f"job feeds failed: {e}")
+        rows = []
+    # newest first within each source, then take turns between sources so
+    # the per-run cap doesn't hand every slot to whichever feed is busiest
+    by_src: dict[str, list] = {}
+    for r in sorted(rows, key=lambda r: r.get("posted", ""), reverse=True):
+        by_src.setdefault(r.get("source", ""), []).append(r)
+    rows = []
+    while any(by_src.values()):
+        for lst in by_src.values():
+            if lst:
+                rows.append(lst.pop(0))
+    for r in rows:
+        tkey = (r["title"].lower(), (r.get("org") or "").lower())
+        if r["url"] in known or tkey in known_titles:
+            continue
+        new_cards.append(_feed_card(r))
+        known.add(r["url"])
+        known_titles.add(tkey)
+        if len(new_cards) >= MAX_NEW_PER_RUN:
+            break
+    feed_cards = len(new_cards)
+
+    # 2) opportunity programs via web search (undated → expire 30d after found)
 
     for template in SEARCH_QUERIES:
         query = template.format(year=year)
@@ -236,6 +305,9 @@ async def run_search(chat=None) -> dict:
             text = f"{title} {snippet}"
             host = re.sub(r"^www\.", "", re.sub(r"^https?://", "", url)
                           .split("/")[0])
+            if any(b in host for b in BOARD_HOSTS) or \
+                    re.search(r"flexjobs|indeed|ziprecruiter|glassdoor", host):
+                continue   # job-board front doors are noise, the feeds cover jobs
             new_cards.append({
                 "id": _job_id(url), "title": title[:140], "org": "",
                 "location": "", "type": _classify_type(text),
@@ -248,7 +320,7 @@ async def run_search(chat=None) -> dict:
             known.add(url)
         await asyncio.sleep(1.5)   # be polite to the search engine
 
-    await _enrich(new_cards, chat)
+    await _enrich(new_cards[feed_cards:], chat)   # feeds already have org/location
 
     # physical prune happens here (daily) — listings older than MAX_AGE_DAYS
     # are gone for good, except the ones Anna starred
@@ -262,6 +334,7 @@ async def run_search(chat=None) -> dict:
     data["jobs"] = data["jobs"][:400]          # keep the file sane
     data["meta"]["last_run"] = datetime.now().strftime("%Y-%m-%d %H:%M")
     data["meta"]["last_new"] = len(new_cards)
+    data["meta"]["last_feed_new"] = feed_cards
     _save(data)
     logger.info(f"Job hunt done: {len(new_cards)} new, "
                 f"{len(data['jobs'])} total")

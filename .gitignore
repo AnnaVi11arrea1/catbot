@@ -32,12 +32,19 @@ web/published/
 # Job Scout findings (personal job hunt data)
 jobs.json
 
+# Career desk: résumés, profile (phone/email), applications, apply-bot
+# browser profile (logins), screenshots — all personal
+career/
+
 # Anna's rendered pictures + render state
 creations/
 
 # ============ Large binaries (not distributable via git) ============
 # Vosk ear models, Kokoro TTS weights — several GB; downloaded separately
 models/
+
+# Third-party donor models are local authoring references, not source assets.
+art/reference/
 
 # ============ Dependencies & build output ============
 venv/
