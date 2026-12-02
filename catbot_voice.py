@@ -377,6 +377,20 @@ class VoiceEngine:
 
         self._stop_speech = threading.Event()
 
+        # ---- barge-in: his ears stay on while he talks ----
+        # Audio captured DURING speech is rerouted to interrupt_q (see
+        # _mic_callback); _interrupt_loop decodes it with its own recognizer,
+        # ignores the echo of Catbot's own voice, and when Anna genuinely
+        # talks over him: cuts the speech short, hears her sentence out, and
+        # hands it to the main loop so he pivots to what she said.
+        self.barge_in = os.getenv("CATBOT_BARGE_IN", "1").split("#")[0] \
+            .strip().lower() not in ("0", "off", "no", "false")
+        self.interrupt_q: "queue.Queue[bytes]" = queue.Queue()
+        self._barge_in_hit = threading.Event()    # Anna talked over him
+        self._interrupt_done = threading.Event()  # her sentence is finalized
+        self._pending_interrupt: str | None = None
+        self._current_speech_words: set = set()   # echo filter for the above
+
         # Microphone: system default unless CATBOT_MIC names one explicitly.
         # (Lesson learned: "smart" device preference once picked a virtual
         # ASUS processing device that captured pure silence — he went deaf.)
@@ -494,7 +508,8 @@ class VoiceEngine:
             ROOT / "models" / os.getenv("CATBOT_EAR_MODEL", ""),
             ROOT / "models" / "vosk-model-en-us-0.22",
             VOSK_BIG, VOSK_SMALL] if m and m.exists()), VOSK_SMALL)
-        self._rec = vosk.KaldiRecognizer(vosk.Model(str(model_dir)), SAMPLE_RATE)
+        self._model = vosk.Model(str(model_dir))
+        self._rec = vosk.KaldiRecognizer(self._model, SAMPLE_RATE)
         # NOTE: this Vosk build has no SetEndpointerDelays, so we can't tune its
         # internal endpoint timer — instead _listen_loop does its OWN fast
         # end-of-speech detection (finalize once the partial transcript stops
@@ -549,6 +564,8 @@ class VoiceEngine:
 
     def start(self):
         threading.Thread(target=self._listen_loop, daemon=True).start()
+        if self.barge_in:
+            threading.Thread(target=self._interrupt_loop, daemon=True).start()
         threading.Thread(target=self._task_poll_loop, daemon=True).start()
         threading.Thread(target=self._notify_poll_loop, daemon=True).start()
         threading.Thread(target=self._ambient_meow_loop, daemon=True).start()
@@ -563,9 +580,9 @@ class VoiceEngine:
         self._set("asleep" if on else "off")
 
     def hush(self):
-        """The pause button: kill current speech IMMEDIATELY and clear
-        anything queued. This is the hard stop the voice can't provide
-        (his mic is muted while he talks, so he can't hear 'stop')."""
+        """Kill current speech IMMEDIATELY and clear anything queued.
+        Used by the pause button, and by the barge-in ears when Anna
+        talks over him (see _interrupt_loop)."""
         self._stop_speech.set()
         try:
             sd.stop()
@@ -619,14 +636,20 @@ class VoiceEngine:
     # ---------------- listening ----------------
 
     def _mic_callback(self, indata, frames, t, status):
-        if self.enabled and not self.speaking.is_set():
-            data = bytes(indata)
-            if self.mic_gain != 1.0:
-                # software boost for far-field mics (e.g. the desk camera):
-                # scale samples, clip at int16 range
-                x = np.frombuffer(data, dtype=np.int16).astype(np.float32)
-                data = np.clip(x * self.mic_gain, -32768, 32767).astype(np.int16).tobytes()
-            self.audio_q.put(data)
+        if not self.enabled:
+            return
+        speaking = self.speaking.is_set()
+        if speaking and not self.barge_in:
+            return                    # legacy mode: deaf while talking
+        data = bytes(indata)
+        if self.mic_gain != 1.0:
+            # software boost for far-field mics (e.g. the desk camera):
+            # scale samples, clip at int16 range
+            x = np.frombuffer(data, dtype=np.int16).astype(np.float32)
+            data = np.clip(x * self.mic_gain, -32768, 32767).astype(np.int16).tobytes()
+        # while he talks, audio goes to the interrupt ears instead of the
+        # conversation recognizer — so he can hear Anna cut in
+        (self.interrupt_q if speaking else self.audio_q).put(data)
 
     def _listen_loop(self):
         """Capture + recognize, with our OWN fast endpointing.
@@ -670,6 +693,13 @@ class VoiceEngine:
                                    callback=self._mic_callback):
                 logger.info("Microphone open")
                 while True:
+                    # a barge-in utterance finalized by the interrupt ears is
+                    # handled here, in the same thread as normal utterances
+                    pending, self._pending_interrupt = self._pending_interrupt, None
+                    if pending:
+                        logger.info(f"handling barge-in utterance: {pending!r}")
+                        self._handle(pending)
+                        continue
                     data = self.audio_q.get()
                     if self._grec is not None:
                         # same audio, constrained decode — read at finalize
@@ -694,6 +724,118 @@ class VoiceEngine:
         except Exception as e:
             logger.exception("Microphone failed")
             self._set("error", f"mic: {e}")
+
+    # ---------------- barge-in (listening while speaking) ----------------
+
+    INTERRUPT_MIN_NOVEL = 2   # words NOT in his own sentence before he yields
+
+    def _is_interruption(self, partial: str) -> bool:
+        """Is this partial transcript (heard over his own voice) Anna
+        actually cutting in — as opposed to the speaker echo of what he's
+        saying, or background filler?"""
+        words = [w for w in partial.lower().split()
+                 if w not in self.JUNK_UTTERANCES]
+        if not words:
+            return False
+        text = " ".join(words)
+        # his name, a learned wake variant, or any quiet/stop phrase always
+        # cuts him off — that's Anna addressing him, full stop
+        if re.search(BOT, text, re.I) or re.search(STOP_WORDS, text, re.I) \
+                or (RE_LEARNED_WAKE and RE_LEARNED_WAKE.search(text)):
+            return True
+        # echo guard: his own sentence coming back through the mic is made of
+        # his own words — demand a couple of words he is NOT currently saying
+        novel = [w for w in words if w not in self._current_speech_words]
+        return len(novel) >= self.INTERRUPT_MIN_NOVEL
+
+    def _finish_interrupt(self, text: str):
+        """Hand Anna's interruption to the main loop and unblock say()."""
+        text = (text or "").strip()
+        if text and text.lower() not in self.JUNK_UTTERANCES:
+            self._pending_interrupt = text
+        self._interrupt_done.set()
+
+    def _interrupt_loop(self):
+        """His ears while he talks. Decodes mic audio captured during speech
+        with a dedicated recognizer; when Anna genuinely talks over him it
+        stops his voice mid-sentence (hush), keeps listening until she
+        finishes, then hands her utterance to _listen_loop via
+        _pending_interrupt so he answers THAT instead."""
+        irec = vosk.KaldiRecognizer(self._model, SAMPLE_RATE)
+        while True:
+            self.speaking.wait()          # only works while he's talking
+            # fresh session: drop whatever leaked in since last time
+            while not self.interrupt_q.empty():
+                try: self.interrupt_q.get_nowait()
+                except queue.Empty: break
+            irec.Reset()
+            last_partial, change_ts, triggered = "", time.monotonic(), False
+            while True:
+                try:
+                    data = self.interrupt_q.get(timeout=0.15)
+                except queue.Empty:
+                    data = None
+                now = time.monotonic()
+                if data is not None:
+                    try:
+                        accepted = irec.AcceptWaveform(data)
+                    except Exception:
+                        accepted = False
+                    if accepted:
+                        text = json.loads(irec.Result()).get("text", "").strip()
+                        if triggered:
+                            self._finish_interrupt(text or last_partial)
+                            break
+                        last_partial = ""    # a closed utterance of pure echo
+                        continue
+                    partial = json.loads(
+                        irec.PartialResult()).get("partial", "").strip()
+                    if partial != last_partial:
+                        last_partial, change_ts = partial, now
+                        if not triggered and self._is_interruption(partial):
+                            triggered = True
+                            logger.info(f"barge-in: heard {partial!r} over "
+                                        f"my own voice — yielding")
+                            metrics.count("catbot.voice.barge_in")
+                            self._barge_in_hit.set()
+                            self.hush()   # speaking stays set → audio keeps
+                            #               flowing here until she's done
+                if triggered:
+                    # same fast endpointing as _listen_loop: she paused
+                    if last_partial and (now - change_ts) >= self.end_silence:
+                        text = json.loads(
+                            irec.FinalResult()).get("text", "").strip()
+                        self._finish_interrupt(text or last_partial)
+                        break
+                    if (now - change_ts) > 8:      # never wedge say() forever
+                        self._finish_interrupt(last_partial)
+                        break
+                elif not self.speaking.is_set():
+                    break                 # he finished talking uninterrupted
+
+    def _collect_barge_in(self, spoken: list | None = None,
+                          full_text: str | None = None):
+        """Called from say()'s cleanup when an interruption happened: wait
+        for the interrupt ears to finish hearing Anna's sentence (mic audio
+        keeps flowing to them while `speaking` is still set), then rewrite
+        the last history entry so the brain knows exactly where it was cut
+        off — that's what lets it pivot instead of resuming the old thought."""
+        if not self._barge_in_hit.is_set():
+            return
+        self._interrupt_done.wait(timeout=10)
+        try:
+            if spoken is not None and self.history \
+                    and self.history[-1]["role"] == "assistant" \
+                    and clean_for_speech(self.history[-1]["content"]) == full_text:
+                said = " ".join(spoken).strip()
+                self.history[-1]["content"] = (
+                    (said if said else "") + " … [I was interrupted mid-reply "
+                    "right here — Anna's next message is what she cut in "
+                    "with, so respond to that instead of finishing this]")
+        except Exception:
+            pass
+        self._barge_in_hit.clear()
+        self._interrupt_done.clear()
 
     JUNK_UTTERANCES = {"the", "a", "an", "uh", "um", "huh", "but", "and", "oh"}
 
@@ -1060,6 +1202,9 @@ class VoiceEngine:
                     elif n.get("type") == "jobs":
                         self.say(n.get("message") or
                                  "Nya! New job leads are in the Jobs tab!")
+                    elif n.get("type") in ("sweeps", "sweeps_entered"):
+                        self.say(n.get("message") or
+                                 "Nya! Sweepstakes news — check the Sweeps tab!")
                     elif n.get("type") == "network_device":
                         # nothing to open, so no pending_confirm — just tell her
                         self.say(n.get("message") or
@@ -1156,8 +1301,14 @@ class VoiceEngine:
             self._set("engaged" if self.engaged else "asleep")
             return
         with self.say_lock:
-            self.speaking.set()              # mute the mic
+            self.speaking.set()              # mic reroutes to the interrupt ears
             self._stop_speech.clear()        # a fresh utterance may proceed
+            self._barge_in_hit.clear()
+            self._interrupt_done.clear()
+            # the echo filter: words he's about to say, so the interrupt ears
+            # can tell his own voice from Anna's
+            self._current_speech_words = set(re.findall(r"[a-z']+", clean.lower()))
+            spoken: list[str] = []           # sentences that actually played
             try:
                 chunks = [c for c in SENTENCE_SPLIT.split(clean) if c.strip()]
                 play_q: "queue.Queue" = queue.Queue(maxsize=3)
@@ -1168,7 +1319,8 @@ class VoiceEngine:
                         item = play_q.get()
                         if item is None or self._stop_speech.is_set():
                             return
-                        samples, sr = item
+                        chunk, samples, sr = item
+                        spoken.append(chunk)
                         if not first_played.is_set():
                             first_played.set()
                             self._set("speaking", text)
@@ -1201,20 +1353,25 @@ class VoiceEngine:
                 worker = threading.Thread(target=player, daemon=True)
                 worker.start()
                 for chunk in chunks:
-                    if self._stop_speech.is_set():   # pause button pressed
+                    if self._stop_speech.is_set():   # interrupted / paused
                         break
                     samples, sr = self._synthesize(chunk)
-                    play_q.put((samples, sr))
+                    play_q.put((chunk, samples, sr))
                 play_q.put(None)
                 worker.join()
             except Exception as e:
                 logger.exception("speech synthesis failed")
                 self._set("error", f"voice: {e}")
             finally:
+                # if Anna talked over him, hear her out and note the cutoff
+                # (must run BEFORE speaking.clear() so her audio keeps
+                # reaching the interrupt ears while she finishes)
+                self._collect_barge_in(spoken, clean)
                 # drop anything the mic caught of our own voice, reopen ears
-                while not self.audio_q.empty():
-                    try: self.audio_q.get_nowait()
-                    except queue.Empty: break
+                for aq in (self.audio_q, self.interrupt_q):
+                    while not aq.empty():
+                        try: aq.get_nowait()
+                        except queue.Empty: break
                 self._rec.Reset()
                 self.speaking.clear()
                 self._set("engaged" if self.engaged else "asleep")
@@ -1231,6 +1388,7 @@ class VoiceEngine:
                     self._meow_cache = self._synthesize(
                         random.choice(["mew!", "nya~", "purr purr."]), speed=1.1)
                 samples, sr = self._meow_cache
+                self._current_speech_words = {"mew", "nya", "purr"}
                 self.speaking.set()
                 sd.play(samples * 0.45, sr,        # soft — ambient, not alarming
                         device=self._pick_output_device())
@@ -1238,9 +1396,11 @@ class VoiceEngine:
             except Exception:
                 pass
             finally:
-                while not self.audio_q.empty():
-                    try: self.audio_q.get_nowait()
-                    except queue.Empty: break
+                self._collect_barge_in()   # Anna can talk over a meow too
+                for aq in (self.audio_q, self.interrupt_q):
+                    while not aq.empty():
+                        try: aq.get_nowait()
+                        except queue.Empty: break
                 self._rec.Reset()
                 self.speaking.clear()
 

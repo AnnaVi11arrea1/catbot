@@ -13,7 +13,10 @@ lets you switch between (or combine) all of your AI models.
   answered aloud — no mouse, no keyboard — until you say **“Catbot Sleep.”**
   (First visit per device: one tap to grant the microphone.) 🎤 is
   push-to-talk for a single question; 🌙 switches voice off entirely.
-  The mic pauses while Catbot speaks so he never answers himself.
+  **His ears stay on while he talks**: interrupt him mid-sentence and he
+  stops, hears you out, and pivots to what you said (he filters out the
+  echo of his own voice; `CATBOT_BARGE_IN=0` restores the old
+  mic-muted-while-speaking behavior).
 - **Model harness** — pick Ollama (free, local, works now), Claude,
   ChatGPT/OpenAI, or Gemini per message. A `custom` slot accepts any
   OpenAI-compatible endpoint (Groq, GitHub Models, Azure, LM Studio…).
