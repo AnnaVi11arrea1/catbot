@@ -1965,6 +1965,116 @@ async def career_file(kind: str, name: str):
     return FileResponse(f)
 
 
+# ---- sweepstakes scout: daily 6am hunt + the Sweeps tab -------------------
+import sweeps as sweeps_mod
+
+sweeps_status = {"running": False, "last_result": None}
+
+
+async def _run_sweeps_hunt(announce: bool) -> dict:
+    global _notify_seq
+    if sweeps_status["running"]:
+        return {"error": "already running"}
+    sweeps_status["running"] = True
+    try:
+        result = await sweeps_mod.run_search(chat=_jobs_chat_fn())
+        sweeps_status["last_result"] = result
+        if announce and (result.get("new") or result.get("entered")):
+            n_new, n_in = result.get("new", 0), len(result.get("entered", []))
+            msg = (f"I went sweepstakes hunting and found {n_new} new "
+                   f"giveaway{'s' if n_new != 1 else ''}!")
+            if n_in:
+                msg += (f" I already entered {n_in} of them for you — "
+                        f"details are in your email.")
+            msg += " The rest are waiting in the Sweeps tab."
+            _notify_seq += 1
+            live_notifications[_notify_seq] = {
+                "id": _notify_seq, "type": "sweeps",
+                "message": msg, "announced": False,
+            }
+        return result
+    except Exception as e:
+        logger.exception("sweeps hunt failed")
+        sweeps_status["last_result"] = {"error": str(e)[:200]}
+        return {"error": str(e)[:200]}
+    finally:
+        sweeps_status["running"] = False
+
+
+async def _sweeps_loop():
+    """Hunt every morning at 6. Same catch-up rules as the job scout: if the
+    server was off at 6am sharp, run late — but only before noon, and never
+    on the very first activation."""
+    await asyncio.sleep(60)   # let providers + the rest of startup settle
+    while True:
+        now = datetime.now()
+        last = sweeps_mod.load_sweeps()["meta"].get("last_run", "")
+        today6 = now.replace(hour=6, minute=0, second=0, microsecond=0)
+        if last and today6 <= now < today6.replace(hour=12) \
+                and last[:10] < now.strftime("%Y-%m-%d"):
+            logger.info("Sweeps scout: catch-up hunt (missed 6am)")
+            await _run_sweeps_hunt(announce=True)
+            continue                       # recompute the next sleep
+        target = today6 if now < today6 else today6 + timedelta(days=1)
+        wait = (target - now).total_seconds()
+        logger.info(f"Sweeps scout: next hunt at {target:%Y-%m-%d %H:%M} "
+                    f"({wait / 3600:.1f}h)")
+        await asyncio.sleep(max(60, wait))
+        await _run_sweeps_hunt(announce=True)
+
+
+@app.get("/api/sweeps")
+async def get_sweeps():
+    data = sweeps_mod.load_sweeps()
+    return {"sweeps": data["sweeps"], "meta": data["meta"],
+            "running": sweeps_status["running"],
+            "profile_ready": sweeps_mod.profile_ready()}
+
+
+@app.post("/api/sweeps/search")
+async def sweeps_search_now():
+    """The Sweeps tab's 'hunt now' button. Runs in the background."""
+    if sweeps_status["running"]:
+        return JSONResponse({"error": "hunt already running"}, 409)
+    asyncio.create_task(_run_sweeps_hunt(announce=False))
+    return {"status": "running"}
+
+
+@app.post("/api/sweeps/{sweep_id}/approve")
+async def sweeps_approve(sweep_id: str):
+    """✅ Approve: try to auto-enter right now (blocking, up to ~1 min).
+    On success the toast + email fire from sweeps.py; the voice hears
+    about it via a notification here."""
+    global _notify_seq
+    sweep = await asyncio.to_thread(sweeps_mod.approve_sweep, sweep_id)
+    if sweep is None:
+        return JSONResponse({"error": "unknown sweep"}, 404)
+    if sweep["status"] == "entered":
+        _notify_seq += 1
+        live_notifications[_notify_seq] = {
+            "id": _notify_seq, "type": "sweeps_entered",
+            "message": f"Nya! I just entered you in {sweep['title'][:80]}! "
+                       f"Details are in your email.",
+            "announced": False,
+        }
+    return {"sweep": sweep}
+
+
+@app.post("/api/sweeps/{sweep_id}/deny")
+async def sweeps_deny(sweep_id: str):
+    return {"ok": sweeps_mod.deny_sweep(sweep_id)}
+
+
+@app.delete("/api/sweeps/{sweep_id}")
+async def sweeps_delete(sweep_id: str):
+    return {"ok": sweeps_mod.deny_sweep(sweep_id)}
+
+
+@app.get("/sweeps")
+async def sweeps_page():
+    return FileResponse(WEB / "sweeps.html")
+
+
 @app.get("/api/look")
 async def get_look():
     """Current Catbot Studio customization — the 3D cat polls this so edits
@@ -2277,6 +2387,9 @@ async def _start_live_watch():
     asyncio.create_task(_jobs_loop())
     asyncio.create_task(_career_loop())
     logger.info("Job scout armed: daily hunt at 8:00")
+
+    asyncio.create_task(_sweeps_loop())
+    logger.info("Sweeps scout armed: daily hunt at 6:00")
 
     if YT_CHANNELS:
         asyncio.create_task(_live_watch_loop())

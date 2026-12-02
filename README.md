@@ -17,6 +17,17 @@ lets you switch between (or combine) all of your AI models.
   stops, hears you out, and pivots to what you said (he filters out the
   echo of his own voice; `CATBOT_BARGE_IN=0` restores the old
   mic-muted-while-speaking behavior).
+- **🎁 Sweepstakes scout** — every morning at 6 Catbot hunts a curated list
+  of known, reputable sweepstakes sites for free giveaways (up to 100 per
+  hunt, never a repeat). The **/sweeps** tab shows each find as a card —
+  prize, host, deadline when known — with **✅ approve** / **✕ deny**. With
+  an entry profile in `.env` (`CATBOT_SWEEPS_*`) he auto-enters the simple,
+  captcha-free entry forms and fires a **desktop toast + email**
+  (`CATBOT_SMTP_*`) for every confirmed entry; anything he can't safely
+  enter says why on the card so you can enter it yourself. Cards
+  auto-delete after 30 days. *(Heads-up: most sweeps hide entry behind
+  captchas or sponsor logins — those always land as enter-it-yourself
+  cards, and some sponsors' rules prohibit automated entries.)*
 - **Model harness** — pick Ollama (free, local, works now), Claude,
   ChatGPT/OpenAI, or Gemini per message. A `custom` slot accepts any
   OpenAI-compatible endpoint (Groq, GitHub Models, Azure, LM Studio…).

@@ -31,6 +31,7 @@ web/published/
 
 # Job Scout findings (personal job hunt data)
 jobs.json
+sweeps.json
 
 # Career desk: résumés, profile (phone/email), applications, apply-bot
 # browser profile (logins), screenshots — all personal

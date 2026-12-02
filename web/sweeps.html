@@ -1,0 +1,213 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Catbot 🎁 Sweeps Scout</title>
+<link rel="icon" type="image/png" href="/icon-192.png">
+<script src="/auth.js"></script>
+<style>
+  :root {
+    --bg: #0b0e1a; --panel: rgba(22, 27, 48, 0.85); --panel-solid: #161b30;
+    --text: #e8eaf6; --dim: #8890b5; --cyan: #8be9fd; --pink: #ff79c6;
+    --purple: #bd93f9; --gold: #f1fa8c; --green: #50fa7b;
+    --border: rgba(139, 233, 253, 0.18);
+  }
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body { background: var(--bg); color: var(--text); min-height: 100vh;
+         font-family: 'Segoe UI', system-ui, -apple-system, sans-serif; }
+  #stars { position: fixed; inset: 0; z-index: 0; pointer-events: none; }
+  .star { position: absolute; background: #fff; border-radius: 50%;
+          animation: twinkle 3s ease-in-out infinite; }
+  @keyframes twinkle { 0%,100% {opacity:.15} 50% {opacity:.9} }
+
+  header { position: relative; z-index: 2; display: flex; align-items: center;
+           gap: 14px; padding: 14px 18px 8px; flex-wrap: wrap; }
+  header h1 { font-size: 1.3em; letter-spacing: 1px; }
+  header h1 span { color: var(--pink); }
+  header a.back { color: var(--cyan); text-decoration: none; font-size: .9em;
+                  border: 1px solid var(--border); border-radius: 16px;
+                  padding: 6px 12px; background: var(--panel); }
+  #meta { color: var(--dim); font-size: .8em; flex: 1; }
+  button, input { background: var(--panel); color: var(--text);
+    border: 1px solid var(--border); border-radius: 18px; padding: 8px 14px;
+    font-size: .88em; cursor: pointer; }
+  input { cursor: text; }
+  #hunt.running { border-color: var(--pink); color: var(--pink);
+                  animation: twinkle 1.2s infinite; }
+  #profileWarn { position: relative; z-index: 2; margin: 4px 18px 0;
+    color: var(--gold); font-size: .8em; display: none; }
+
+  #filters { position: relative; z-index: 2; display: flex; flex-wrap: wrap;
+             gap: 8px; align-items: center; padding: 8px 18px; }
+  #q { flex: 1; min-width: 220px; }
+  .chip { border-radius: 18px; padding: 7px 13px; user-select: none; }
+  .chip.on { background: rgba(255,121,198,.22); border-color: var(--pink); }
+
+  #grid { position: relative; z-index: 1; display: grid; gap: 12px;
+          grid-template-columns: repeat(auto-fill, minmax(320px, 1fr));
+          padding: 10px 18px 30px; }
+  .card { background: var(--panel); border: 1px solid var(--border);
+          border-radius: 14px; padding: 14px 16px; display: flex;
+          flex-direction: column; gap: 7px; position: relative; }
+  .card.entered { border-color: var(--green);
+                  box-shadow: 0 0 14px rgba(80,250,123,.18); }
+  .card h3 { font-size: .98em; line-height: 1.35; padding-right: 30px; }
+  .card h3 a { color: var(--cyan); text-decoration: none; }
+  .card h3 a:hover { text-decoration: underline; }
+  .badges { display: flex; flex-wrap: wrap; gap: 6px; }
+  .badge { font-size: .7em; text-transform: uppercase; letter-spacing: .5px;
+           border-radius: 10px; padding: 2px 9px; border: 1px solid var(--border); }
+  .badge.st-pending { color: var(--gold); border-color: rgba(241,250,140,.4); }
+  .badge.st-manual { color: var(--purple); border-color: rgba(189,147,249,.4); }
+  .badge.st-entered { color: var(--green); border-color: rgba(80,250,123,.4); }
+  .badge.host { color: var(--dim); }
+  .badge.ends { color: var(--pink); border-color: rgba(255,121,198,.4); }
+  .snippet { color: var(--dim); font-size: .82em; line-height: 1.45; }
+  .row2 { color: var(--dim); font-size: .78em; }
+  .row2 b { color: var(--text); font-weight: 600; }
+  .reason { color: var(--gold); font-size: .78em; line-height: 1.4; }
+  .btnrow { display: flex; gap: 8px; margin-top: 3px; flex-wrap: wrap; }
+  .approve { color: var(--bg); background: var(--green); border: none;
+             border-radius: 14px; padding: 6px 14px; font-weight: 600;
+             font-size: .82em; }
+  .approve[disabled] { opacity: .55; cursor: wait; }
+  .openlink { color: var(--bg); background: var(--cyan); border: none;
+              border-radius: 14px; padding: 6px 14px; font-weight: 600;
+              text-decoration: none; font-size: .82em; }
+  .actions { position: absolute; top: 10px; right: 10px; display: flex; gap: 4px; }
+  .actions button { padding: 3px 9px; border-radius: 10px; font-size: .95em; }
+  #empty { grid-column: 1/-1; text-align: center; color: var(--dim);
+           padding: 50px 0; font-size: .95em; }
+</style>
+</head>
+<body>
+<div id="stars"></div>
+<header>
+  <a class="back" href="/">← Chat</a>
+  <h1>🎁 Sweeps <span>Scout</span></h1>
+  <div id="meta">loading…</div>
+  <button id="hunt">🐾 Hunt now</button>
+</header>
+<div id="profileWarn">⚠ No entry profile yet — fill in the CATBOT_SWEEPS_*
+  lines in .env so Catbot can auto-enter for you. Until then every card is
+  enter-it-yourself.</div>
+<div id="filters">
+  <input id="q" type="search" placeholder="Search prize, site, title… ">
+  <span class="chip on" data-st="">All</span>
+  <span class="chip" data-st="pending">🕐 Pending</span>
+  <span class="chip" data-st="manual">✍️ Manual</span>
+  <span class="chip" data-st="entered">✅ Entered</span>
+</div>
+<div id="grid"><div id="empty">Loading the prize board, nya…</div></div>
+
+<script>
+// starfield to match the chat page
+const stars = document.getElementById('stars');
+for (let i = 0; i < 60; i++) {
+  const s = document.createElement('div');
+  s.className = 'star';
+  const size = Math.random() * 2.2 + .6;
+  s.style.cssText = `width:${size}px;height:${size}px;left:${Math.random()*100}%;` +
+    `top:${Math.random()*100}%;animation-delay:${Math.random()*3}s`;
+  stars.appendChild(s);
+}
+
+let SWEEPS = [], activeSt = '', pollTimer = null;
+const grid = document.getElementById('grid');
+const q = document.getElementById('q');
+const filters = document.getElementById('filters');
+const meta = document.getElementById('meta');
+const huntBtn = document.getElementById('hunt');
+
+const esc = t => (t || '').replace(/[&<>"']/g,
+  c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+
+async function load() {
+  const r = await fetch('/api/sweeps');
+  const data = await r.json();
+  SWEEPS = data.sweeps || [];
+  const entered = SWEEPS.filter(s => s.status === 'entered').length;
+  meta.textContent = (data.meta?.last_run
+    ? `Last hunt: ${data.meta.last_run} · ${data.meta.last_new ?? 0} new`
+    : 'No hunt yet — press Hunt now!') +
+    ` · ${SWEEPS.length} live · ${entered} entered`;
+  document.getElementById('profileWarn').style.display =
+    data.profile_ready ? 'none' : 'block';
+  huntBtn.classList.toggle('running', !!data.running);
+  huntBtn.textContent = data.running ? '🐾 Hunting…' : '🐾 Hunt now';
+  if (data.running && !pollTimer) pollTimer = setInterval(load, 5000);
+  if (!data.running && pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+  render();
+}
+
+function render() {
+  const needle = q.value.trim().toLowerCase();
+  const rows = SWEEPS.filter(s => {
+    if (activeSt && s.status !== activeSt) return false;
+    if (!needle) return true;
+    return [s.title, s.host_label, s.prize, s.snippet, s.status]
+      .join(' ').toLowerCase().includes(needle);
+  });
+  grid.innerHTML = rows.length ? '' :
+    '<div id="empty">Nothing here — try another filter, or press Hunt now 🐾</div>';
+  for (const s of rows) {
+    const card = document.createElement('div');
+    card.className = 'card' + (s.status === 'entered' ? ' entered' : '');
+    const badges = [
+      `<span class="badge st-${esc(s.status)}">${esc(s.status)}</span>`,
+      `<span class="badge host">${esc(s.host_label || s.host)}</span>`,
+      s.end_date ? `<span class="badge ends">ends ${esc(s.end_date)}</span>` : '',
+    ].join('');
+    const btns =
+      s.status === 'entered'
+        ? `<a class="openlink" href="${esc(s.url)}" target="_blank" rel="noopener">Open ↗</a>`
+        : `<button class="approve" title="Catbot tries to enter for you">✅ Approve &amp; enter</button>
+           <a class="openlink" href="${esc(s.url)}" target="_blank" rel="noopener">Open &amp; enter yourself ↗</a>`;
+    card.innerHTML = `
+      <div class="actions">
+        <button class="del" title="Deny (won't come back)">✕</button>
+      </div>
+      <h3><a href="${esc(s.url)}" target="_blank" rel="noopener">${esc(s.title)}</a></h3>
+      <div class="badges">${badges}</div>
+      ${s.prize ? `<div class="row2">🏆 <b>${esc(s.prize)}</b></div>` : ''}
+      <div class="snippet">${esc(s.snippet)}</div>
+      ${s.reason ? `<div class="reason">ℹ️ ${esc(s.reason)}</div>` : ''}
+      <div class="row2">found ${esc(s.date_found)}${
+        s.entered_date ? ` · entered ${esc(s.entered_date)} ✅` : ''}</div>
+      <div class="btnrow">${btns}</div>`;
+    const ap = card.querySelector('.approve');
+    if (ap) ap.onclick = async () => {
+      ap.disabled = true; ap.textContent = '🐾 Entering…';
+      try {
+        const r = await fetch(`/api/sweeps/${s.id}/approve`, {method: 'POST'});
+        const data = await r.json();
+        if (data.sweep) Object.assign(s, data.sweep);
+      } finally { render(); }
+    };
+    card.querySelector('.del').onclick = async () => {
+      await fetch(`/api/sweeps/${s.id}/deny`, {method: 'POST'});
+      SWEEPS = SWEEPS.filter(x => x.id !== s.id); render();
+    };
+    grid.appendChild(card);
+  }
+}
+
+filters.addEventListener('click', e => {
+  const chip = e.target.closest('.chip');
+  if (!chip) return;
+  activeSt = chip.dataset.st;
+  filters.querySelectorAll('.chip').forEach(c =>
+    c.classList.toggle('on', c === chip));
+  render();
+});
+q.addEventListener('input', render);
+huntBtn.onclick = async () => {
+  await fetch('/api/sweeps/search', {method: 'POST'});
+  huntBtn.classList.add('running'); huntBtn.textContent = '🐾 Hunting…';
+  if (!pollTimer) pollTimer = setInterval(load, 5000);
+};
+load();
+</script>
+</body>
+</html>
