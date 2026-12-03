@@ -16,7 +16,39 @@
  */
 const { app, BrowserWindow, Tray, Menu, ipcMain, shell } = require('electron');
 const path = require('path');
-const { execFileSync } = require('child_process');
+const fs = require('fs');
+const { execFileSync, spawn } = require('child_process');
+
+// Open links in Google Chrome, not the Windows default browser. CATBOT_CHROME
+// overrides the path; if Chrome isn't installed, fall back to the default.
+function chromePath() {
+  const rel = path.join('Google', 'Chrome', 'Application', 'chrome.exe');
+  const candidates = [process.env.CATBOT_CHROME]
+    .concat(['PROGRAMFILES', 'PROGRAMFILES(X86)', 'LOCALAPPDATA']
+      .map((v) => process.env[v] && path.join(process.env[v], rel)));
+  return candidates.find((p) => p && fs.existsSync(p));
+}
+// Same profile pick as open_chrome.py: the signed-in profile, so the link lands
+// as a tab in your existing window. CATBOT_CHROME_PROFILE overrides.
+function chromeProfile() {
+  if (process.env.CATBOT_CHROME_PROFILE) return process.env.CATBOT_CHROME_PROFILE;
+  try {
+    const state = JSON.parse(fs.readFileSync(path.join(process.env.LOCALAPPDATA,
+      'Google', 'Chrome', 'User Data', 'Local State'), 'utf8'));
+    const prof = state.profile || {};
+    const cache = prof.info_cache || {};
+    const signedIn = Object.keys(cache).filter((d) => cache[d].user_name);
+    return (prof.last_active_profiles || []).find((d) => signedIn.includes(d))
+      || signedIn[0] || prof.last_used;
+  } catch (e) { return undefined; }
+}
+function openInChrome(url) {
+  const exe = chromePath();
+  if (!exe) return shell.openExternal(url);
+  const profile = chromeProfile();
+  const args = profile ? [`--profile-directory=${profile}`, url] : [url];
+  spawn(exe, args, { detached: true, stdio: 'ignore' }).unref();
+}
 
 const STOP_SCRIPT = path.join(__dirname, '..', 'stop_catbot.ps1');
 
@@ -96,7 +128,7 @@ async function createWindow() {
       }));
     } catch {}
     Menu.buildFromTemplate([
-      { label: '💬 Open Catbot chat', click: () => shell.openExternal(CHAT_URL) },
+      { label: '💬 Open Catbot chat', click: () => openInChrome(CHAT_URL) },
       { type: 'separator' },
       { label: '🐾 Pet him', click: () => act('pet') },
       { label: '⚔️ Lightsaber', click: () => act('saber') },
@@ -105,7 +137,7 @@ async function createWindow() {
       { label: '🎨 Customize Catbot (look + voice)', click: () => act('customize') },
       { label: '🧠 Brain (voice model)', submenu: brainItems },
       { label: '🖥 Catbot terminal (say "open a catbot terminal")',
-        click: () => shell.openExternal(CHAT_URL + '/#terminal') },
+        click: () => openInChrome(CHAT_URL + '/#terminal') },
       { type: 'separator' },
       { label: '🫥 Hide pet (tray icon brings him back)', click: () => win.hide() },
       { label: '↻ Reload the cat', click: () => win.reload() },
@@ -125,7 +157,7 @@ ipcMain.on('pet-drag', (_e, dx, dy) => {
   win.setBounds({ x: Math.round(b.x + dx), y: Math.round(b.y + dy),
                   width: W, height: H });
 });
-ipcMain.on('open-chat', () => shell.openExternal(CHAT_URL));
+ipcMain.on('open-chat', () => openInChrome(CHAT_URL));
 
 /* ---- Catbot's dedicated terminal window ----
    Its own frameless, always-on-top, resizable window (NOT the pet, NOT one of
@@ -191,7 +223,7 @@ function createTray() {
     tray = new Tray(ICON);
     tray.setToolTip('Catbot 3D — click to chat');
     const menu = Menu.buildFromTemplate([
-      { label: '💬 Open Catbot chat', click: () => shell.openExternal(CHAT_URL) },
+      { label: '💬 Open Catbot chat', click: () => openInChrome(CHAT_URL) },
       { label: '🐱 Show / hide pet',
         click: () => win && (win.isVisible() ? win.hide() : win.show()) },
       { label: '🖥 Catbot terminal', click: openTerminalWindow },
@@ -199,7 +231,7 @@ function createTray() {
       { label: '✖ Quit Catbot (stops everything)', click: quitEverything },
     ]);
     tray.setContextMenu(menu);
-    tray.on('click', () => shell.openExternal(CHAT_URL));
+    tray.on('click', () => openInChrome(CHAT_URL));
   } catch (e) { /* tray icon missing — pet still works */ }
 }
 

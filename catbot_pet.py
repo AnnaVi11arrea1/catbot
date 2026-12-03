@@ -15,7 +15,7 @@ import logging
 import math
 import random
 import threading
-import webbrowser
+from open_chrome import open_url
 import tkinter as tk
 from tkinter import colorchooser
 from pathlib import Path
@@ -122,7 +122,7 @@ class CatbotPet:
         self.cv.bind("<Button-1>", self._press)
         self.cv.bind("<B1-Motion>", self._drag)
         self.cv.bind("<ButtonRelease-1>", self._release)
-        self.cv.bind("<Double-Button-1>", lambda e: webbrowser.open(CHAT_URL))
+        self.cv.bind("<Double-Button-1>", lambda e: open_url(CHAT_URL))
 
         # voice engine — the pet's own ears and Kokoro voice.
         # The big ear model takes ~20s to load, so boot it in the background
@@ -145,7 +145,7 @@ class CatbotPet:
 
         menu = tk.Menu(self.root, tearoff=0)
         menu.add_command(label="💬 Open Catbot chat",
-                         command=lambda: webbrowser.open(CHAT_URL))
+                         command=lambda: open_url(CHAT_URL))
         if HAS_VOICE:
             menu.add_checkbutton(label="🎙 Voice (ears + speech)",
                                  variable=self.voice_on,
@@ -177,7 +177,7 @@ class CatbotPet:
         image = Image.open(ICON_PNG)
         tray_menu = pystray.Menu(
             pystray.MenuItem("💬 Open Catbot chat",
-                             lambda: webbrowser.open(CHAT_URL), default=True),
+                             lambda: open_url(CHAT_URL), default=True),
             pystray.MenuItem("🐱 Show / hide pet",
                              lambda: self.root.after(0, self._toggle)),
             pystray.Menu.SEPARATOR,

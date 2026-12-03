@@ -29,7 +29,7 @@ import logging
 import os
 import socket
 import threading
-import webbrowser
+from open_chrome import open_url
 from pathlib import Path
 
 import webview
@@ -88,7 +88,7 @@ class Api:
     """Called from JS inside the page (pywebview.api.*)."""
 
     def open_chat(self):
-        webbrowser.open(CHAT_URL)
+        open_url(CHAT_URL)
 
 
 class Pet3D:
@@ -164,7 +164,7 @@ class Pet3D:
         image = Image.open(ICON_PNG)
         tray_menu = pystray.Menu(
             pystray.MenuItem("💬 Open Catbot chat",
-                             lambda: webbrowser.open(CHAT_URL), default=True),
+                             lambda: open_url(CHAT_URL), default=True),
             pystray.MenuItem("🐱 Show / hide pet", self._toggle_window),
             pystray.MenuItem("🎙 Voice (ears + speech)", self._toggle_voice,
                              checked=lambda item: self.voice_on),

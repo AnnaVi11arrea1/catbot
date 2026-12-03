@@ -1016,8 +1016,8 @@ class VoiceEngine:
                 return True
             m = RE_PAGE.match(text)
             if m:
-                import webbrowser
-                webbrowser.open(LOCAL_PAGES[m.group(1).lower()])
+                from open_chrome import open_url
+                open_url(LOCAL_PAGES[m.group(1).lower()])
                 self.say(f"Opening the {m.group(1).lower()}!")
                 return True
             m = RE_APP.match(text)
@@ -1028,9 +1028,9 @@ class VoiceEngine:
                 return True
             m = RE_SEARCH.match(text)
             if m:
-                import webbrowser
+                from open_chrome import open_url
                 q = m.group(1).strip()
-                webbrowser.open("https://www.google.com/search?q=" +
+                open_url("https://www.google.com/search?q=" +
                                 q.replace(" ", "+"))
                 self.say(f"Searching for {q}!")
                 return True
@@ -1039,8 +1039,8 @@ class VoiceEngine:
                 site = m.group(1).lower().strip()
                 url = self._resolve_site(site)
                 if url:
-                    import webbrowser
-                    webbrowser.open(url)
+                    from open_chrome import open_url
+                    open_url(url)
                     self.say(f"Opening {site}!")
                     return True
         except Exception as e:
@@ -1225,8 +1225,8 @@ class VoiceEngine:
                     os.startfile(pc["file"])       # a finished creation
                     self.say("Here it is! I hope you love it, nya!")
                 else:
-                    import webbrowser
-                    webbrowser.open(pc["url"])
+                    from open_chrome import open_url
+                    open_url(pc["url"])
                     self.say("Opening it now!")
             except Exception:
                 logger.exception("open confirm target failed")
