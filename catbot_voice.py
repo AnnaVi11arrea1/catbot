@@ -288,12 +288,6 @@ def _mic_rms(device) -> float:
         return 0.0
 
 
-def _mic_is_silent(device) -> bool:
-    """True if a capture device yields only digital silence (virtual
-    processing devices not wired to a real mic do this)."""
-    return _mic_rms(device) < 1.0
-
-
 # name fragments of virtual/loopback devices that must never be his ears
 VIRTUAL_MIC_HINTS = ("sonar", "voicemod", "virtual", "stereo mix",
                      "sound mapper", "primary sound", "line in",

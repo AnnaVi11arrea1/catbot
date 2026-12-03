@@ -19,6 +19,7 @@ certs/
 # Logs — pet.log holds transcripts of spoken conversation,
 # terminal_audit.log holds every shell command Catbot has run
 *.log
+*.log.[0-9]*
 
 # Devices seen on the home network (names, IPs, MAC addresses)
 catbot_net_known.json

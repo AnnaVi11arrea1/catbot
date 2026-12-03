@@ -63,6 +63,11 @@ const ICON = path.join(__dirname, '..', 'catbot_tray.png');
 const W = 380, H = 440;
 
 let win = null;
+let studioWin = null;  // 🎨 Studio, its own window beside the pet
+let petScale = 100;    // % of W×H — the Studio's Size slider (persisted as look.pet_scale)
+let shownScale = 100;  // the size actually on screen — eases toward petScale
+const petSize = () => ({ width: Math.round(W * shownScale / 100),
+                         height: Math.round(H * shownScale / 100) });
 let tray = null;
 let termWin = null;    // Catbot's own dedicated terminal window
 
@@ -81,9 +86,15 @@ async function createWindow() {
   const { screen } = require('electron');
   const area = screen.getPrimaryDisplay().workArea;
 
+  try {
+    const r = await fetch(`http://127.0.0.1:${HTTP_PORT}/api/look`,
+                          { signal: AbortSignal.timeout(1500) });
+    petScale = shownScale = clampScale((await r.json()).pet_scale);
+  } catch { /* server still booting — start at 100% */ }
+  const { width: PW, height: PH } = petSize();
   win = new BrowserWindow({
-    width: W, height: H,
-    x: area.x + area.width - W - 40, y: area.y + 40,
+    width: PW, height: PH,
+    x: area.x + area.width - PW - 40, y: area.y + 40,
     // NOTE: resizable:false at construction breaks sizing of transparent
     // windows on Windows (window blows up to screen size) — lock it after.
     transparent: true, frame: false,
@@ -95,14 +106,31 @@ async function createWindow() {
     },
   });
   win.setAlwaysOnTop(true, 'screen-saver');   // float above most windows
-  win.setBounds({ x: area.x + area.width - W - 40, y: area.y + 40,
-                  width: W, height: H });
+  win.setBounds({ x: area.x + area.width - PW - 40, y: area.y + 40,
+                  width: PW, height: PH });
   win.setResizable(false);
 
-  if (await serverUp()) {
+  /* start_catbot boots the server alongside the pet. Give it up to 20 s
+     before falling back to the disk copy, so startup shows ONE Catbot instead
+     of the disk copy first and then the real one. The window is transparent,
+     so nothing is visible while we wait. */
+  let up = await serverUp();
+  for (let i = 0; !up && i < 40; i++) {
+    await new Promise(r => setTimeout(r, 500));
+    up = await serverUp();
+  }
+  if (up) {
     win.loadURL(PET_URL);
   } else {
     win.loadFile(LOCAL_PAGE, { query: { pet: '1', clear: '1' } });
+    /* start_catbot launches the pet and the server together, so the server is
+       often still booting at this point. The disk copy can't reach /api/* or
+       fetch /skins/*.glb (no look sync, no voice state, skin picker does
+       nothing), so keep checking and hop onto the server once it answers. */
+    const retry = setInterval(async () => {
+      if (!win || win.isDestroyed()) return clearInterval(retry);
+      if (await serverUp()) { clearInterval(retry); win.loadURL(PET_URL); }
+    }, 2000);
   }
 
   /* right-click menu — the classic pet had one, so this one does too.
@@ -134,7 +162,7 @@ async function createWindow() {
       { label: '⚔️ Lightsaber', click: () => act('saber') },
       { label: '💥 Smash a rock', click: () => act('smash') },
       { type: 'separator' },
-      { label: '🎨 Customize Catbot (look + voice)', click: () => act('customize') },
+      { label: '🎨 Customize Catbot (look, size, voice)', click: openStudio },
       { label: '🧠 Brain (voice model)', submenu: brainItems },
       { label: '🖥 Catbot terminal (say "open a catbot terminal")',
         click: () => openInChrome(CHAT_URL + '/#terminal') },
@@ -154,8 +182,95 @@ ipcMain.on('pet-drag', (_e, dx, dy) => {
   // round-trips the size through DIP conversion and the window slowly
   // inflates with every move event
   const b = win.getBounds();
-  win.setBounds({ x: Math.round(b.x + dx), y: Math.round(b.y + dy),
-                  width: W, height: H });
+  if (sizeAnchor) { sizeAnchor.cx += dx; sizeAnchor.bottom += dy; }  // dragged mid-resize
+  win.setBounds({ x: Math.round(b.x + dx), y: Math.round(b.y + dy), ...petSize() });
+});
+ipcMain.on('open-studio', () => openStudio());
+
+/* ---- 🎨 Studio window ----
+   The Studio used to render inside the pet's own 380×440 window, where it got
+   squished and scrolled. Now it's a separate always-on-top window placed next
+   to the cat on whichever side has room (left first, then right, then below/
+   above), clamped to the screen, and sized to its content. */
+const STUDIO_W = 270;
+function clampScale(v) { v = Number(v); return Number.isFinite(v) ? Math.min(200, Math.max(50, v)) : 100; }
+function placeStudio(h) {
+  if (!studioWin || studioWin.isDestroyed() || !win) return;
+  const { screen } = require('electron');
+  const p = win.getBounds();
+  const area = screen.getDisplayMatching(p).workArea;
+  const gap = 8;
+  h = Math.min(h, area.height);
+  let x, y = p.y + Math.round((p.height - h) / 2);
+  if (p.x - gap - STUDIO_W >= area.x) x = p.x - gap - STUDIO_W;                       // left
+  else if (p.x + p.width + gap + STUDIO_W <= area.x + area.width) x = p.x + p.width + gap; // right
+  else {                                                                              // below / above
+    x = p.x + Math.round((p.width - STUDIO_W) / 2);
+    y = (p.y + p.height + gap + h <= area.y + area.height) ? p.y + p.height + gap : p.y - gap - h;
+  }
+  x = Math.min(Math.max(x, area.x), area.x + area.width - STUDIO_W);
+  y = Math.min(Math.max(y, area.y), area.y + area.height - h);
+  studioWin.setBounds({ x, y, width: STUDIO_W, height: h });
+}
+function openStudio() {
+  if (studioWin && !studioWin.isDestroyed()) { studioWin.show(); studioWin.focus(); return; }
+  studioWin = new BrowserWindow({
+    width: STUDIO_W, height: 640, show: false, frame: false, resizable: false,
+    alwaysOnTop: true, skipTaskbar: true, backgroundColor: '#10142a',
+    title: 'Catbot Studio',
+    webPreferences: { preload: path.join(__dirname, 'studio-preload.js'),
+                      contextIsolation: true },
+  });
+  studioWin.setAlwaysOnTop(true, 'screen-saver');
+  placeStudio(640);
+  studioWin.loadURL(`http://127.0.0.1:${HTTP_PORT}/studio.html`);
+  studioWin.on('closed', () => { studioWin = null; });
+}
+ipcMain.on('studio-fit', (_e, contentH) => {     // page measured itself → no scroll bar
+  placeStudio(Math.ceil(contentH) + 2);
+  if (studioWin && !studioWin.isDestroyed()) studioWin.show();
+});
+ipcMain.on('studio-close', () => { if (studioWin && !studioWin.isDestroyed()) studioWin.close(); });
+ipcMain.on('studio-preview', (_e, changes) => {
+  if (!win) return;
+  win.webContents.executeJavaScript(
+    `window.catbotApplyLook && window.catbotApplyLook(${JSON.stringify(changes)})`).catch(() => {});
+});
+/* Size slider: the pet window GLIDES to the new size (eased, ~60 fps) instead
+   of snapping on every slider tick — snapping made him jump around. His feet
+   stay pinned to one anchor (bottom-centre, captured when the resize starts,
+   so rounding can't make him creep), and the Studio only moves at the end,
+   and only if he grew into it. */
+let sizeAnchor = null, sizeTimer = null;
+function overlaps(a, b) {
+  return a.x < b.x + b.width && b.x < a.x + a.width && a.y < b.y + b.height && b.y < a.y + a.height;
+}
+function sizeStep() {
+  if (!win || win.isDestroyed()) return;
+  const diff = petScale - shownScale;
+  shownScale = Math.abs(diff) < .4 ? petScale : shownScale + diff * .22;
+  const { screen } = require('electron');
+  const { width, height } = petSize();
+  const area = screen.getDisplayMatching(win.getBounds()).workArea;
+  let x = Math.round(sizeAnchor.cx - width / 2), y = Math.round(sizeAnchor.bottom - height);
+  x = Math.min(Math.max(x, area.x), area.x + area.width - width);
+  y = Math.min(Math.max(y, area.y), area.y + area.height - height);
+  win.setBounds({ x, y, width, height });
+  if (shownScale === petScale) {                       // arrived
+    clearInterval(sizeTimer); sizeTimer = null; sizeAnchor = null;
+    win.setResizable(false);
+    if (studioWin && !studioWin.isDestroyed() && overlaps(win.getBounds(), studioWin.getBounds()))
+      placeStudio(studioWin.getBounds().height);
+  }
+}
+ipcMain.on('pet-scale', (_e, pct) => {
+  if (!win) return;
+  petScale = clampScale(pct);
+  if (sizeTimer) return;                               // already gliding — new target picked up
+  const b = win.getBounds();
+  sizeAnchor = { cx: b.x + b.width / 2, bottom: b.y + b.height };
+  win.setResizable(true);                              // Windows ignores setBounds sizes otherwise
+  sizeTimer = setInterval(sizeStep, 16);
 });
 ipcMain.on('open-chat', () => openInChrome(CHAT_URL));
 

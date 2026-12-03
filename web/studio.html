@@ -1,0 +1,139 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Catbot Studio</title>
+<!--
+  The desktop pet's 🎨 Studio, in its own window (pet-electron/main.js opens it
+  beside the cat, wherever the screen has room, sized to fit — no scrolling).
+  Edits preview instantly through window.catbotStudio (pet-electron/studio-preload.js)
+  and persist via POST /api/look, the same file the 3D page reads.
+  Opened in a normal browser it still works; the pet just picks changes up on
+  its 3-second look poll instead of instantly.
+  Keep the option lists in step with web/catbot3d.html (HATS / ACCS / VOICES / SKINS).
+-->
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  html, body { background: #10142a; color: #e8eaf6; overflow: hidden;
+               font-family: 'Segoe UI', system-ui, sans-serif; user-select: none; }
+  #panel { padding: 12px 16px 14px; }
+  .bar { display: flex; align-items: center; justify-content: space-between;
+         margin-bottom: 8px; -webkit-app-region: drag; }
+  h2 { font-size: 14px; color: #8be9fd; letter-spacing: .06em; }
+  .x { -webkit-app-region: no-drag; background: none; border: none; color: #8890b5;
+       font-size: 16px; cursor: pointer; padding: 0 4px; }
+  .x:hover { color: #ff79c6; }
+  h3 { font-size: 10px; color: #8890b5; letter-spacing: .18em; margin: 12px 0 4px;
+       text-transform: uppercase; }
+  .row { display: flex; align-items: center; gap: 8px; margin: 6px 0; }
+  label { font-size: 12px; color: #c9cff0; width: 58px; flex-shrink: 0; }
+  input[type=range] { flex: 1; accent-color: #8be9fd; min-width: 0; }
+  input[type=color] { width: 48px; height: 24px; border: none; background: none;
+                      padding: 0; cursor: pointer; }
+  select { flex: 1; background: #232a4d; color: #e8eaf6; font-size: 12px; min-width: 0;
+           border: 1px solid rgba(139,233,253,.3); border-radius: 6px; padding: 3px 6px; }
+  .val { font-size: 11px; color: #8be9fd; width: 40px; text-align: right;
+         font-variant-numeric: tabular-nums; }
+  .hint { font-size: 10px; color: #5a628a; margin: 2px 0 0 66px; }
+  .foot { display: flex; gap: 8px; justify-content: center; margin-top: 14px; }
+  button.b { background: #232a4d; color: #e8eaf6; border: 1px solid rgba(139,233,253,.3);
+             border-radius: 12px; padding: 4px 12px; font-size: 12px; cursor: pointer; }
+  button.b:hover { border-color: #8be9fd; }
+  button.mini { padding: 1px 8px; font-size: 11px; }
+</style>
+</head>
+<body>
+<div id="panel">
+  <div class="bar"><h2>✨ Catbot Studio</h2><button class="x" id="close" title="close">✕</button></div>
+
+  <h3>On the desktop</h3>
+  <div class="row"><label>Size</label><input type="range" id="pet_scale" min="50" max="200" step="5"><span class="val" id="pet_scale_v"></span></div>
+  <div class="row"><label>Turn</label><input type="range" id="turn" min="-180" max="180" step="1"><span class="val" id="turn_v"></span></div>
+  <div class="row"><label></label><button class="b mini" id="faceMe">↺ face me</button></div>
+  <div class="hint">or scroll the wheel / Shift+drag on him</div>
+
+  <h3>Look</h3>
+  <div class="row"><label>Skin</label><select id="skin"></select></div>
+  <div class="row"><label>Fur</label><input type="color" id="fur"></div>
+  <div class="row"><label>Eyes</label><input type="color" id="eye"></div>
+  <div class="row"><label>Neon</label><input type="color" id="acc_color"></div>
+  <div class="row"><label>Chunky</label><input type="range" id="width" min=".6" max="1.4" step=".05"></div>
+  <div class="row"><label>Tall</label><input type="range" id="height" min=".6" max="1.4" step=".05"></div>
+  <div class="row"><label>Ears ↕</label><input type="range" id="ear" min=".5" max="1.8" step=".05"></div>
+  <div class="row"><label>Ears ↔</label><input type="range" id="ear_width" min=".6" max="1.6" step=".05"></div>
+  <div class="row"><label>Pupils</label><input type="range" id="pupil" min=".4" max="1.8" step=".05"></div>
+  <div class="row"><label>Hat</label><select id="hat"></select></div>
+  <div class="row"><label>Extra</label><select id="acc"></select></div>
+
+  <h3>Voice</h3>
+  <div class="row"><label>Voice</label><select id="voice"></select></div>
+
+  <div class="foot">
+    <button class="b" id="reset">↺ reset look</button>
+    <button class="b" id="done">done ✔</button>
+  </div>
+</div>
+<script>
+const SKINS  = ['classic', 'cartoon fur'];
+const HATS   = ['none', 'party', 'wizard', 'crown', 'top hat', 'beanie', 'bow',
+                'halo', 'mohawk', 'propeller', 'space helmet', 'cowboy'];
+const ACCS   = ['none', 'neon collar', 'cyber visor', 'ear rings', 'tail rings', 'neon claws'];
+const VOICES = ['af_heart', 'af_bella', 'af_nicole', 'af_sky', 'af_sarah',
+                'bf_emma', 'bf_isabella', 'am_michael', 'elevenlabs'];
+const DEFAULTS = { fur: '#9a7bd8', eye: '#b388ff', width: 1, height: 1, ear: 1,
+                   ear_width: 1, pupil: 1, hat: 'none', acc: 'none', acc_color: '#2affd5' };
+const NUM = ['width', 'height', 'ear', 'ear_width', 'pupil', 'turn', 'pet_scale'];
+const bridge = window.catbotStudio;           // only inside the Electron pet
+const $ = id => document.getElementById(id);
+const fill = (id, list) => $(id).innerHTML = list.map(v => `<option>${v}</option>`).join('');
+fill('skin', SKINS); fill('hat', HATS); fill('acc', ACCS); fill('voice', VOICES);
+
+let look = {}, editingUntil = 0, saveTimer = null;
+const showVals = () => {
+  $('pet_scale_v').textContent = `${look.pet_scale ?? 100}%`;
+  $('turn_v').textContent = `${look.turn ?? 0}°`;
+};
+function syncInputs() {
+  for (const k of Object.keys(look)) if ($(k) && k !== 'voice') $(k).value = look[k];
+  showVals();
+}
+function save() {
+  clearTimeout(saveTimer);
+  saveTimer = setTimeout(() => fetch('/api/look', { method: 'POST',
+    headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(look) })
+    .catch(() => {}), 250);
+}
+function edit(changes) {
+  Object.assign(look, changes);
+  editingUntil = Date.now() + 4000;
+  showVals();
+  if ('pet_scale' in changes) bridge?.setScale(look.pet_scale);
+  bridge?.preview(changes);                   // instant on the pet
+  save();                                     // durable
+}
+for (const id of ['fur', 'eye', 'acc_color', 'width', 'height', 'ear', 'ear_width',
+                  'pupil', 'hat', 'acc', 'skin', 'turn', 'pet_scale']) {
+  $(id).addEventListener('input', () =>
+    edit({ [id]: NUM.includes(id) ? parseFloat($(id).value) : $(id).value }));
+}
+$('faceMe').onclick = () => { edit({ turn: 0 }); syncInputs(); };
+$('voice').onchange = e => fetch('/api/voice', { method: 'POST',
+  headers: { 'Content-Type': 'application/json' },
+  body: JSON.stringify({ voice: e.target.value }) }).catch(() => {});
+$('reset').onclick = () => { edit({ ...DEFAULTS }); syncInputs(); };
+$('done').onclick = $('close').onclick = () => bridge ? bridge.close() : window.close();
+
+async function pull() {                       // follow changes made elsewhere
+  if (Date.now() < editingUntil) return;      // (wheel-turning him, the browser page…)
+  try {
+    const r = await fetch('/api/look', { cache: 'no-store' });
+    if (r.ok) { look = await r.json(); syncInputs(); }
+  } catch (e) {}
+}
+pull().then(() => bridge?.fit(document.getElementById('panel').scrollHeight));
+setInterval(pull, 1500);
+fetch('/api/voice').then(r => r.json()).then(j => { if (j.voice) $('voice').value = j.voice; })
+  .catch(() => {});
+</script>
+</body>
+</html>

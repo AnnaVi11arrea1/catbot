@@ -4,7 +4,7 @@ Catbot Ears — the voice engine, standalone.
 The transparent Electron pet (pet-electron/) only renders the cat; the ears
 and Kokoro voice live here, exactly as they did inside the desktop pets.
 The engine reports its state to the server (/api/pet_state), and every
-Catbot face — Electron pet, porthole pet, browser page — mirrors it via
+Catbot face — the Electron pet and the browser page — mirrors it via
 /api/monitor.
 
 Run without a console window:  pythonw catbot_ears.py
@@ -16,9 +16,18 @@ import threading
 import time
 from pathlib import Path
 
+from logging.handlers import RotatingFileHandler
+
+# pet.log holds conversation transcripts, so cap it: 5 MB, one old copy kept.
 logging.basicConfig(
-    filename=str(Path(__file__).parent / "pet.log"), level=logging.INFO,
-    format="%(asctime)s %(name)s %(levelname)s %(message)s")
+    level=logging.INFO,
+    format="%(asctime)s %(name)s %(levelname)s %(message)s",
+    handlers=[RotatingFileHandler(Path(__file__).parent / "pet.log",
+                                  maxBytes=5_000_000, backupCount=1,
+                                  encoding="utf-8")])
+# httpx logs every request at INFO, and the ears poll the server several times a
+# second, which was ~90% of pet.log. Its warnings and errors still come through.
+logging.getLogger("httpx").setLevel(logging.WARNING)
 log = logging.getLogger("ears")
 
 SINGLETON_PORT = 8808       # one set of ears — two would fight over the mic

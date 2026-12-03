@@ -70,8 +70,6 @@ venv\Scripts\python.exe server.py            # the brain
 venv\Scripts\pythonw.exe catbot_ears.py      # voice (ears + Kokoro speech)
 pet-electron\node_modules\electron\dist\electron.exe pet-electron
                                              # transparent 3D Cyber-Feline pet
-venv\Scripts\pythonw.exe catbot_pet3d.py     # (porthole-style 3D pet fallback)
-venv\Scripts\pythonw.exe catbot_pet.py       # (classic 2D pet, still works)
 ```
 
 **To stop everything:** click the pet's tray icon → **Quit Catbot**, or run
@@ -97,9 +95,8 @@ a belly power core, and galaxy eyes. Fully procedural Three.js
   always-on-top Electron window: the cat floats directly on the desktop.
   Drag to move, tray icon for chat/hide/quit, click the status pill to
   open chat. Voice runs separately in `catbot_ears.py` (both are started
-  by `start_catbot.bat`). Fallback: `catbot_pet3d.py` renders the same cat
-  in an opaque rounded "porthole" via pywebview/WebView2, with voice
-  built in.
+  by `start_catbot.bat`). The older porthole 3D pet and classic 2D pet are
+  archived in `archive/legacy-pets/` (see its README to run one again).
 * **Stays in sync:** the 🎨 Customize editor's colors/sliders/hats
   (`catbot_look.json`, served at `/api/look`) restyle the 3D cat live, and
   the voice engine's state (asleep/listening/thinking/speaking) drives his

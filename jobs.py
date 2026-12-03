@@ -220,10 +220,6 @@ async def _enrich(cards: list[dict], chat) -> None:
         logger.warning(f"job enrichment skipped: {e}")
 
 
-def get_job(job_id: str) -> dict | None:
-    return next((j for j in _load()["jobs"] if j["id"] == job_id), None)
-
-
 def update_job(job_id: str, **fields) -> None:
     data = _load()
     for j in data["jobs"]:

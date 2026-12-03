@@ -102,6 +102,7 @@
 import * as THREE from 'three';
 import { OrbitControls } from './vendor/OrbitControls.js';
 import { RoomEnvironment } from './vendor/RoomEnvironment.js';
+import { GLTFLoader } from './vendor/GLTFLoader.js';
 
 const PARAMS = new URLSearchParams(location.search);
 const PET_MODE = PARAMS.has('pet');
@@ -115,7 +116,12 @@ if (PET_MODE) document.body.classList.add('pet');
    Falls back to blueprint colors when the server isn't reachable.          */
 const LOOK = { fur: '#9a7bd8', eye: '#b388ff', width: 1.0, height: 1.0,
                ear: 1.0, ear_width: 1.0, pupil: 1.0, hat: 'none',
-               acc: 'none', acc_color: '#2affd5' };
+               acc: 'none', acc_color: '#2affd5', skin: 'classic',
+               turn: 0,          // ° he's turned on the desktop (wheel / Shift+drag / Studio)
+               pet_scale: 100 }; // % size of the desktop pet window (Electron resizes it)
+/* 'classic' = the procedural cat built below; others load a Blender-made .glb
+   (art/reference/cartoon-fluff/export_app_skin.py → web/skins/) */
+const SKINS = { classic: null, 'cartoon fur': '/skins/catbot-cartoon.glb' };
 const HATS = ['none', 'party', 'wizard', 'crown', 'top hat', 'beanie', 'bow',
               'halo', 'mohawk', 'propeller', 'space helmet', 'cowboy'];
 const ACCS = ['none', 'neon collar', 'cyber visor', 'ear rings',
@@ -1642,6 +1648,456 @@ document.getElementById('status').onclick = () => {
    webContents.executeJavaScript — see pet-electron/main.js context-menu */
 window.catbotActions = { pet: petTheCat, saber: toggleSaber, smash: startSmash };
 
+/* ============================================================ GLB skins
+   A skin swaps the whole procedural body for a rigged Blender model. The model
+   sits inside `cat`, so the idle bob, Chunky/Tall sliders and click-to-pet keep
+   working; the procedural parts are just hidden. Hats, accessories and the
+   saber live on the procedural body, so they don't show on a GLB skin (yet).
+   The .glb ships with no baked animation — everything below is live:
+   head/neck follow the pointer, tail sways, body breathes, fur spikes wobble
+   when petted, and the body's "lower lip" shape key lip-syncs.               */
+const skinRoot = new THREE.Group(); skinRoot.visible = false; cat.add(skinRoot);
+const proceduralParts = [];
+let classicFitBox = null;     // pet framing: classic outline (see keepPetInFrame)
+/* ---- recolouring the skin from the Studio's Fur / Eyes pickers ----
+   The skin's fur is painted per vertex (purple with a white chest/muzzle), so a
+   plain material colour would grey the whites. Instead the shader shifts the
+   painted colours by the difference between the picked fur colour and the
+   default: hue rotates, saturation/brightness scale, and near-white areas keep
+   their white. Default fur = no change. Eyes: the green ring is painted into
+   the lens textures, so the lens materials get the same shift on their final
+   colour, turning the model's green to the picked eye hue (default = green). */
+const SKIN_FUR_DEFAULT = '#9a7bd8', SKIN_EYE_DEFAULT = '#b388ff';
+const SKIN_EYE_GREEN = '#9cff6c';                          // the model's own lens glow
+const furShift = { value: new THREE.Vector3(0, 1, 1) };   // (hue turns, sat ×, value ×)
+const eyeShift = { value: new THREE.Vector3(0, 1, 1) };
+/* where='albedo' shifts the painted colour (fur); where='final' shifts the
+   lit + glowing result (lens rings live in both texture and emission) */
+function tintMaterial(m, shift, where) {
+  if (m.userData.tinted) return;
+  m.userData.tinted = true;
+  m.customProgramCacheKey = () => 'catbotTint_' + where;
+  m.onBeforeCompile = sh => {
+    sh.uniforms.uShift = shift;
+    const hook = where === 'albedo' ? '#include <color_fragment>' : '#include <opaque_fragment>';
+    const target = where === 'albedo' ? 'diffuseColor' : 'gl_FragColor';
+    sh.fragmentShader = sh.fragmentShader
+      .replace('#include <common>', `#include <common>
+uniform vec3 uShift;
+vec3 cbRgb2hsv(vec3 c) {
+  vec4 K = vec4(0., -1./3., 2./3., -1.);
+  vec4 p = mix(vec4(c.bg, K.wz), vec4(c.gb, K.xy), step(c.b, c.g));
+  vec4 q = mix(vec4(p.xyw, c.r), vec4(c.r, p.yzx), step(p.x, c.r));
+  float d = q.x - min(q.w, q.y), e = 1.0e-10;
+  return vec3(abs(q.z + (q.w - q.y) / (6. * d + e)), d / (q.x + e), q.x);
+}
+vec3 cbHsv2rgb(vec3 c) {
+  vec3 p = abs(fract(c.xxx + vec3(1., 2./3., 1./3.)) * 6. - 3.);
+  return c.z * mix(vec3(1.), clamp(p - 1., 0., 1.), c.y);
+}`)
+      .replace(hook, `${hook}
+{ vec3 h = cbRgb2hsv(max(${target}.rgb, 0.));
+  float w = smoothstep(.05, .3, h.y);              // how "coloured" (vs white) this bit is
+  h.x = fract(h.x + uShift.x);
+  h.y = clamp(h.y * uShift.y, 0., 1.);
+  h.z = clamp(h.z * mix(1., uShift.z, w), 0., 1.);
+  ${target}.rgb = cbHsv2rgb(h); }`);
+  };
+  m.needsUpdate = true;
+}
+function recolorSkin() {
+  if (!skin) return;
+  const a = {}, b = {};
+  new THREE.Color(SKIN_FUR_DEFAULT).getHSL(a);
+  new THREE.Color(LOOK.fur || SKIN_FUR_DEFAULT).getHSL(b);
+  /* HSL → the HSV-ish knobs the shader uses; ratios are clamped so an extreme
+     pick (pure black / white) stays readable */
+  furShift.value.set(b.h - a.h,
+                     clamp(b.s / Math.max(a.s, .01), 0, 2.5),
+                     clamp(b.l / Math.max(a.l, .01), .25, 1.8));
+  const eye = (LOOK.eye || SKIN_EYE_DEFAULT).toLowerCase();
+  if (eye === SKIN_EYE_DEFAULT) eyeShift.value.set(0, 1, 1);   // keep the model's green
+  else {
+    new THREE.Color(SKIN_EYE_GREEN).getHSL(a); new THREE.Color(eye).getHSL(b);
+    eyeShift.value.set(b.h - a.h, clamp(b.s / Math.max(a.s, .01), 0, 1.5),
+                       clamp(b.l / Math.max(a.l, .01), .35, 1.4));
+  }
+}
+let skin = null, skinKind = 'classic', skinLoading = false;
+function showSkin(useGlb) {
+  if (!proceduralParts.length)
+    cat.children.forEach(c => { if (c !== skinRoot) proceduralParts.push(c); });
+  proceduralParts.forEach(c => c.visible = !useGlb);
+  skinRoot.visible = useGlb;
+}
+function setSkin(kind) {
+  skinKind = (kind in SKINS) ? kind : 'classic';
+  const url = SKINS[skinKind];
+  if (!url) return showSkin(false);
+  if (skin && skin.url === url) return showSkin(true);
+  if (skinLoading) return;
+  skinLoading = true;
+  new GLTFLoader().loadAsync(url).then(g => {
+    if (skin) skinRoot.remove(skin.root);
+    const root = g.scene;
+    const bones = {}, lips = [];
+    root.traverse(o => {
+      if (o.isBone) bones[o.name] = o;
+      if (o.isMesh) {
+        o.frustumCulled = false;                  // skinned bounds lag the pose
+        const i = o.morphTargetDictionary?.['lower lip'];
+        if (i !== undefined) lips.push([o, i]);
+      }
+    });
+    const B = (...names) => names.map(n => bones[SAN(n)]).filter(Boolean);
+    const byName = re => Object.keys(bones).filter(n => re.test(n)).sort().map(n => bones[n]);
+    skin = { url, root, lips, bones, B,
+             glbRest: new Map(Object.values(bones).map(b => [b, b.quaternion.clone()])),
+             /* the rig has two parallel chains: the face mesh rides spine.003 →
+                spine.006, the eye parts ride neck → head. Same pivots, so we
+                always turn them as pairs or the face and eyes come apart. */
+             neck: B('neck', 'spine.003'), head: B('head', 'spine.006'),
+             tail: byName(/^tail\d*$/).reverse(),              // root → tip
+             spikes: byName(/^furspike/).map((b, i) => ({ b, phase: i * 2.399 })) };
+    skinRoot.add(root);
+    /* fur = the shared toon-fluff material on body / shell / spikes + the tail;
+       eyes = every lens material */
+    root.traverse(o => {
+      if (!o.isMesh) return;
+      [].concat(o.material).forEach(m => {
+        if (/Toon Fluff|Tail Core|Tail Fur/.test(m.name)) tintMaterial(m, furShift, 'albedo');
+        else if (/Lenses/.test(o.name)) tintMaterial(m, eyeShift, 'final');
+      });
+    });
+    recolorSkin();
+    applySkinPose();
+    console.log('[catbot] skin loaded', url, Object.keys(bones).length, 'bones,',
+                skin.tail.length, 'tail,', skin.spikes.length, 'fur spikes');
+    showSkin(SKINS[skinKind] === url);
+  }).catch(e => {
+    console.warn('[catbot] skin failed to load — staying classic', e);
+    skinKind = 'classic'; showSkin(false);
+  }).finally(() => { skinLoading = false; });
+}
+/* ---- sitting pose. The Blender model stands on all fours; this folds it into
+   a sit at load time and makes that the "rest" the live animation works from.
+   Sitting is solved, not hand-posed: tilt the body (rear down), measure where
+   the rump lands, then bend each leg with 2-bone IK so the hind heels and the
+   front paws reach that same floor. If the front legs can't reach (tilt too
+   steep lifts the shoulders), the tilt eases off 2° at a time until they can.
+   Hand-posing kept leaving something floating — the paws at a 48° tilt, the
+   rump at 28° — because every bone change moves which part touches down.  */
+const SIT = {
+  tilt: -44,          // ° body pitch to start from (− = chest up / rump down)
+  minTilt: -14,       // shallowest tilt allowed when easing off for reach
+  hockAhead: .30,     // hind heel sits this far in front of the hip (× leg length)
+  wristAhead: .06,    // front paws this far in front of the shoulder (× leg length)
+};
+const sitSteps = H => [
+  [['hips main'], 'x', H],                            // rump down, chest up
+  [['pelvis.L', 'pelvis.R'], 'x', -H - 18],           // haunch angle (legs then IK'd)
+  [['shoulder.L', 'shoulder.R'], 'x', -H + 17],       // shoulder blades back toward upright
+  [['neck', 'spine.003'], 'x', -H - 18],              // look forward, not at the sky
+  [['head', 'spine.006'], 'x', 14],
+  [['tail.004'], 'x', 20 - (H + 28)],                 // tail rests on the ground…
+  [['tail.003', 'tail.002', 'tail.001'], 'y', 42],    // …and curls round the side
+];   // each step = [bone names, world axis, degrees]; X + tips the front down
+/* GLTFLoader renames nodes ('hips main' → 'hips_main', 'pelvis.L' → 'pelvisL');
+   write Blender's names here and look them up through the same rule */
+const SAN = n => THREE.PropertyBinding.sanitizeNodeName(n);
+const SKIN_HEIGHT = 3.3;          // world units; the pet camera frames ≈ 0 … 4 — leaves headroom for ear tips + head bob
+const AXES = { x: new THREE.Vector3(1, 0, 0), y: new THREE.Vector3(0, 1, 0),
+               z: new THREE.Vector3(0, 0, 1) };
+function rotateBoneWorld(b, qw) {        // apply a WORLD-space rotation to a bone
+  const qp = new THREE.Quaternion(); b.parent.getWorldQuaternion(qp);
+  b.quaternion.premultiply(qp.clone().invert().multiply(qw).multiply(qp));
+  b.updateMatrixWorld(true);
+}
+const rotateWorld = (b, axis, deg) =>
+  rotateBoneWorld(b, new THREE.Quaternion().setFromAxisAngle(AXES[axis], deg * Math.PI / 180));
+const _v1 = new THREE.Vector3();
+const sagAng = v => Math.atan2(v.y, v.z);           // angle in the side (Y/Z) plane
+function applySkinPose(opts = {}) {
+  /* Solve in a neutral frame: the side-plane IK assumes he faces the camera,
+     so a saved Turn (or Chunky/Tall, the idle bob, breathing) must not leak in
+     — solving while turned bent his knees the wrong way. Restored at the end. */
+  const saved = [cat, skinRoot].map(o =>
+    [o, o.position.clone(), o.quaternion.clone(), o.scale.clone()]);
+  saved.forEach(([o]) => { o.position.set(0, 0, 0); o.quaternion.identity(); o.scale.set(1, 1, 1); });
+  cat.updateMatrixWorld(true);
+  try { return solveSkinPose(opts); }
+  finally {
+    saved.forEach(([o, p, q, sc]) => { o.position.copy(p); o.quaternion.copy(q); o.scale.copy(sc); });
+    cat.updateMatrixWorld(true);
+  }
+}
+function solveSkinPose(opts) {
+  const P = { ...SIT, ...opts };
+  const { root, bones } = skin;
+  const bone = n => bones[SAN(n)];
+  const wp = n => bone(n).getWorldPosition(new THREE.Vector3());
+  const turnTo = (b, child, angRad) => {             // aim b→child at a side-plane angle
+    const cur = sagAng(wp(child).sub(wp(b)));
+    rotateWorld(bone(b), 'x', (cur - angRad) * 180 / Math.PI);
+  };
+  const reset = () => {
+    root.scale.setScalar(1); root.position.set(0, 0, 0);
+    skin.glbRest.forEach((q, b) => b.quaternion.copy(q));
+    root.updateMatrixWorld(true);
+  };
+  reset();
+  let bodyMesh = null;
+  root.traverse(o => { if (o.isSkinnedMesh && o.name === 'kitten_body') bodyMesh = o; });
+  /* standing rest angles of the paw segments = their "flat on the floor" angles */
+  const restAng = {};
+  [['hand.L', 'f_toe.L'], ['hand.R', 'f_toe.R'],
+   ['f_toe.L', 'r_pinky.001.L.005'], ['f_toe.R', 'r_pinky.001.R.005'],
+   ['f_toe.L.002', 'r_pinky.001.L.009'], ['f_toe.R.002', 'r_pinky.001.R.009']]
+    .forEach(([b, c]) => { if (bone(b) && bone(c)) restAng[b] = sagAng(wp(c).sub(wp(b))); });
+  /* 2-bone IK in the side plane: rotate `top` then `mid` so `end` lands on T.
+     bend +1 = joint in front of the line (hind knee), −1 = behind (front elbow) */
+  const twoBone = (top, mid, end, T, bend) => {
+    const r = wp(top), m = wp(mid), e = wp(end);
+    const a = Math.hypot(m.y - r.y, m.z - r.z), b = Math.hypot(e.y - m.y, e.z - m.z);
+    const dy = T.y - r.y, dz = T.z - r.z, len = Math.hypot(dy, dz);
+    const L = Math.min(Math.max(len, Math.abs(a - b) + 1e-6), (a + b) * .999);
+    const alpha = Math.acos(Math.min(1, Math.max(-1, (a * a + L * L - b * b) / (2 * a * L))));
+    turnTo(top, mid, Math.atan2(dy, dz) + bend * alpha);
+    turnTo(mid, end, sagAng(_v1.copy(T).sub(wp(mid))));
+    return len <= (a + b) * .999;
+  };
+  const rumpY = () => {          // lowest midline point of the body behind the hips
+    if (!bodyMesh) return wp('hips main').y - .03;
+    root.updateMatrixWorld(true); bodyMesh.skeleton.update();
+    const hz = wp('hips main').z, n = bodyMesh.geometry.attributes.position.count;
+    let lo = Infinity;
+    for (let i = 0; i < n; i += 2) {
+      bodyMesh.getVertexPosition(i, _v1); _v1.applyMatrix4(bodyMesh.matrixWorld);
+      // directly under the hips only — further back is the tail root
+      if (Math.abs(_v1.x) < .014 && _v1.z > hz - .014 && _v1.z < hz + .02) lo = Math.min(lo, _v1.y);
+    }
+    return lo;
+  };
+  /* paw-sole sampler: vertices weighted to this hind foot's bones */
+  if (bodyMesh && !skin.footVerts) {
+    const re = side => new RegExp(`^(hand${side}001|f_toe${side}002|forearm${side}002|` +
+      `r_pinky00[12]${side}0(08|09|10|11)|r_pinky_claw${side}0(08|09|10|11)|` +
+      `spread_b${side}00[45]|claws_b${side}002)$`);
+    const bl = bodyMesh.skeleton.bones, si = bodyMesh.geometry.attributes.skinIndex,
+          sw = bodyMesh.geometry.attributes.skinWeight;
+    skin.footVerts = {};
+    for (const side of ['L', 'R']) {
+      const r = re(side), ids = new Set(bl.map((b, i) => r.test(b.name) ? i : -1).filter(i => i >= 0));
+      const vs = [];
+      for (let i = 0; i < si.count; i++) {
+        let w = 0;
+        for (let k = 0; k < 4; k++) if (ids.has(si.getComponent(i, k))) w += sw.getComponent(i, k);
+        if (w > .5) vs.push(i);
+      }
+      skin.footVerts[side] = vs;
+    }
+  }
+  /* lowest point under the heel third vs the toe third of the sole */
+  const soleProfile = side => {
+    const vs = skin.footVerts?.[side];
+    if (!bodyMesh || !vs?.length) return null;
+    root.updateMatrixWorld(true); bodyMesh.skeleton.update();
+    const pts = vs.map(i => { bodyMesh.getVertexPosition(i, _v1); _v1.applyMatrix4(bodyMesh.matrixWorld);
+                              return [_v1.z, _v1.y]; });
+    let z0 = Infinity, z1 = -Infinity;
+    pts.forEach(([z]) => { z0 = Math.min(z0, z); z1 = Math.max(z1, z); });
+    const third = (z1 - z0) / 3;
+    let heel = Infinity, toe = Infinity;
+    pts.forEach(([z, y]) => { if (z < z0 + third) heel = Math.min(heel, y);
+                              else if (z > z1 - third) toe = Math.min(toe, y); });
+    return { heel, toe };
+  };
+  /* tilt the foot (hock→toes) until heel and toes are level; toes keep their
+     standing angle relative to the floor. Returns the sole's lowest point. */
+  const levelFoot = side => {
+    const foot = `hand.${side}.001`, toes = `f_toe.${side}.002`, digit = `r_pinky.001.${side}.009`;
+    const setAng = a => {
+      turnTo(foot, toes, a);
+      if (restAng[toes] !== undefined) turnTo(toes, digit, restAng[toes]);
+      return soleProfile(side);
+    };
+    let best = null;
+    for (let deg = -40; deg <= 40; deg += 5) {
+      const pr = setAng(deg * Math.PI / 180);
+      if (!pr) return null;
+      const e = Math.abs(pr.heel - pr.toe);
+      if (!best || e < best.e) best = { e, deg };
+    }
+    for (let deg = best.deg - 4; deg <= best.deg + 4; deg += 1) {
+      const pr = setAng(deg * Math.PI / 180), e = Math.abs(pr.heel - pr.toe);
+      if (e < best.e) best = { e, deg };
+    }
+    const pr = setAng(best.deg * Math.PI / 180);
+    return Math.min(pr.heel, pr.toe);
+  };
+  let H = P.tilt, reached = false, floor = 0;
+  for (;; H += 2) {
+    reset();
+    sitSteps(H).forEach(([names, axis, deg]) =>
+      names.forEach(n => bone(n) && rotateWorld(bone(n), axis, deg)));
+    const g = floor = rumpY();                          // the floor = where the rump sits
+    reached = true;
+    for (const s of ['L', 'R']) {
+      /* hind: heel on the floor a bit ahead of the hip, the whole sole flat.
+         "Flat" is judged on the paw MESH, not the bones — the heel pad hangs
+         well below the hock bone, so a flat bone left the heel poking down
+         and the toes tipped up. Two passes: level the sole, then lift the leg
+         so the sole's underside rests exactly on the floor. */
+      const hip = wp(`upper_arm.${s}.001`), kn = wp(`forearm.${s}.001`), hk = wp(`hand.${s}.001`);
+      const hl = hip.distanceTo(kn) + kn.distanceTo(hk);
+      let lift = .008;
+      for (let pass = 0; pass < 3; pass++) {
+        twoBone(`upper_arm.${s}.001`, `forearm.${s}.001`, `hand.${s}.001`,
+                new THREE.Vector3(hip.x, g + lift, hip.z + P.hockAhead * hl), +1);
+        const sole = levelFoot(s);
+        if (!sole) break;
+        lift += g - sole;                         // sole bottom → floor
+      }
+      /* front: wrist just ahead of the shoulder joint at standing wrist height */
+      const sh = wp(`upper_arm.${s}`), el = wp(`forearm.${s}`), wr = wp(`hand.${s}`);
+      const fl = sh.distanceTo(el) + el.distanceTo(wr);
+      reached = twoBone(`upper_arm.${s}`, `forearm.${s}`, `hand.${s}`,
+                        new THREE.Vector3(sh.x, g + .021, sh.z + P.wristAhead * fl), -1) && reached;
+      if (restAng[`hand.${s}`] !== undefined) turnTo(`hand.${s}`, `f_toe.${s}`, restAng[`hand.${s}`]);
+      if (restAng[`f_toe.${s}`] !== undefined)
+        turnTo(`f_toe.${s}`, `r_pinky.001.${s}.005`, restAng[`f_toe.${s}`]);
+    }
+    if (reached || H >= P.minTilt) break;
+  }
+  skin.sitTilt = H;
+  combChestFur(root);
+  skin.rest = new Map(Object.values(bones).map(b => [b, b.quaternion.clone()]));
+  /* fit the POSED body: sit on y=0, centred, SKIN_HEIGHT tall. Measured twice
+     (once to scale, once to re-check after scaling) because skinned bounds can
+     lag a pass behind. The tail is left out so a drooping tail can't lift him
+     off the floor and a raised one doesn't shrink him. */
+  /* the solve ran in world space (neutralised by applySkinPose); the fit
+     below works in skinRoot space */
+  skinRoot.updateMatrixWorld(true);
+  const toLocal = skinRoot.matrixWorld.clone().invert();
+  floor = new THREE.Vector3(0, floor, 0).applyMatrix4(toLocal).y;
+  const measure = (withTail = false) => {
+    root.updateMatrixWorld(true);
+    const box = new THREE.Box3();
+    root.traverse(o => {
+      if (!o.isSkinnedMesh || (!withTail && /Tail/.test(o.name))) return;
+      o.skeleton.update(); o.boundingBox = null; o.computeBoundingBox();
+      box.union(o.boundingBox.clone().applyMatrix4(o.matrixWorld));
+    });
+    return box.applyMatrix4(skinRoot.matrixWorld.clone().invert());
+  };
+  /* floor = the rump contact the legs were solved to (NOT the mesh minimum —
+     the body mesh includes the tail root, which would set the floor instead) */
+  let box = measure();
+  const size = box.getSize(new THREE.Vector3());
+  const k = SKIN_HEIGHT / (box.max.y - floor);
+  root.scale.setScalar(k);
+  box = measure();
+  root.position.set(0, -floor * k,                 // x: centre on the spine, not the box
+                    -(box.min.z + box.max.z) / 2);
+  /* the whole outline, tail included, for the pet camera's keep-in-frame —
+     padded for the live tail wave + head turn, which swing past this pose */
+  const all = skin.fitBox = measure(true), sz = all.getSize(new THREE.Vector3());
+  all.min.x -= .06 * sz.x; all.max.x += .06 * sz.x;
+  all.min.z -= .07 * sz.z; all.max.z += .07 * sz.z;
+  return { tilt: H, reached, w: +(size.x * k).toFixed(2), d: +(size.z * k).toFixed(2) };
+}
+/* Chest fur was built for the STANDING cat, where it hung down. Sitting tips
+   the chest up ~44°, which left those spikes jutting straight out. Comb each
+   chest spike to point down the chest, keeping a little of its sideways /
+   forward splay so it still reads as a fluffy ruff. Spike direction comes from
+   the spike mesh (root = least-weighted vertex, tip = most-weighted): the
+   bones' own axes were rotated by the glTF export and don't follow the spike. */
+function combChestFur(root) {
+  let mesh = null;
+  root.traverse(o => { if (o.isSkinnedMesh && o.name === 'Catbot_Fur_Spikes') mesh = o; });
+  if (!mesh) return;
+  const bl = mesh.skeleton.bones, si = mesh.geometry.attributes.skinIndex,
+        sw = mesh.geometry.attributes.skinWeight;
+  const chest = skin.spikes.map(x => x.b).filter(b => b.parent?.name === 'chestvol');
+  if (!skin.spikeEnds) skin.spikeEnds = {};
+  const pos = i => { mesh.getVertexPosition(i, _v1); return _v1.applyMatrix4(mesh.matrixWorld).clone(); };
+  root.updateMatrixWorld(true); mesh.skeleton.update();
+  for (const b of chest) {
+    let ends = skin.spikeEnds[b.name];
+    if (!ends) {                                   // find root/tip vertices once
+      const bi = bl.indexOf(b); let lo = -1, hi = -1, wlo = 2, whi = -1;
+      for (let i = 0; i < si.count; i++) {
+        let w = 0;
+        for (let k = 0; k < 4; k++) if (si.getComponent(i, k) === bi) w += sw.getComponent(i, k);
+        if (w <= 0) continue;
+        if (w < wlo) { wlo = w; lo = i; }
+        if (w > whi) { whi = w; hi = i; }
+      }
+      if (lo < 0 || hi < 0) continue;
+      ends = skin.spikeEnds[b.name] = { lo, hi };
+    }
+    const d = pos(ends.hi).sub(pos(ends.lo)).normalize();
+    if (d.y < -.75) continue;                      // already lies down the chest
+    const t = new THREE.Vector3(d.x * .45, -1, Math.max(d.z, 0) * .35 + .12).normalize();
+    rotateBoneWorld(b, new THREE.Quaternion().setFromUnitVectors(d, t));
+    mesh.skeleton.update();
+  }
+}
+window.catbotSkinPose = opts => skin && applySkinPose(opts);   // QA/tuning: catbotSkinPose({tilt:-40, hockAhead:.3})
+window.catbotSkin = () => skin;                                              // QA
+window.catbotSkinBones = (...names) => skin && Object.fromEntries(names.map(n => {   // QA: world positions
+  const b = skin.bones[SAN(n)]; if (!b) return [n, null];
+  const v = b.getWorldPosition(new THREE.Vector3()); return [n, v.toArray().map(x => +x.toFixed(3))];
+}));
+const _qp = new THREE.Quaternion(), _qd = new THREE.Quaternion();
+const _ex = new THREE.Euler(), AX_X = new THREE.Vector3(1, 0, 0);
+/* rest pose, then turned by a WORLD-space rotation (bone axes from Blender are
+   arbitrary, world axes aren't: Y up, the cat faces +Z) */
+function poseBone(b, qWorld) {
+  const r = skin.rest.get(b);
+  if (!r) return;
+  b.quaternion.copy(r);
+  if (!qWorld) return;
+  b.parent.getWorldQuaternion(_qp);
+  _qd.copy(_qp).invert().multiply(qWorld).multiply(_qp);
+  b.quaternion.premultiply(_qd);
+}
+const skinLook = { x: 0, y: 0 };
+function updateSkin(t, dt, sleeping, trackX, trackY, purring, mouth) {
+  if (!skin || !skinRoot.visible) return;
+  const breathe = 1 + Math.sin(t * (sleeping ? 1.1 : 2.2)) * .012 + petPulse * .05;
+  skinRoot.scale.set(breathe, 1 - petPulse * .03, breathe);
+  /* head + neck track the pointer (60% head / 40% neck), droop when asleep */
+  const wantY = sleeping ? 0 : trackX * .45 + Math.sin(t * .9) * .05;
+  const wantX = sleeping ? .3 : -trackY * .25;
+  skinLook.y += (wantY - skinLook.y) * Math.min(1, dt * 4);
+  skinLook.x += (wantX - skinLook.x) * Math.min(1, dt * 4);
+  const roll = Math.sin(t * .7) * .03 + petPulse * .15;
+  const q = new THREE.Quaternion();
+  q.setFromEuler(_ex.set(skinLook.x * .4, skinLook.y * .4, roll * .4, 'YXZ'));
+  skin.neck.forEach(b => poseBone(b, q));
+  q.setFromEuler(_ex.set(skinLook.x * .6, skinLook.y * .6, roll * .6, 'YXZ'));
+  skin.head.forEach(b => poseBone(b, q));
+  /* tail: a travelling wave down the chain, livelier when petted */
+  const n = skin.tail.length;
+  skin.tail.forEach((b, i) => {
+    const s = (i + 1) / n;
+    const a = Math.sin(t * 1.4 - i * .55) * (.05 + .07 * s) * (sleeping ? .4 : 1)
+            + petPulse * Math.sin(t * 9 - i) * .12;
+    poseBone(b, q.setFromAxisAngle(THREE.Object3D.DEFAULT_UP, a));
+  });
+  /* fur spikes: tiny idle shimmer, springy wobble on pet / purr */
+  const amp = .025 + petPulse * .35 + (purring ? .06 : 0);
+  skin.spikes.forEach(({ b, phase }) => {
+    const r = skin.rest.get(b);
+    b.quaternion.copy(r).multiply(q.setFromAxisAngle(AX_X,
+      Math.sin(t * 7 + phase) * amp));
+  });
+  /* lip-sync via the body's "lower lip" shape key */
+  skin.lips.forEach(([m, i]) => { m.morphTargetInfluences[i] = mouth; });
+}
+
 /* ============================================================ look + state sync */
 /* Split in two: applyTransforms is cheap (scales only) and safe to run on
    every slider input event; applyLook does the expensive work (regenerating
@@ -1650,6 +2106,7 @@ window.catbotActions = { pet: petTheCat, saber: toggleSaber, smash: startSmash }
 function applyTransforms() {
   setPupilAperture(clamp(LOOK.pupil, .4, 1.8));
   cat.scale.set(LOOK.width, LOOK.height, (LOOK.width + 1) / 2);
+  cat.rotation.y = (+LOOK.turn || 0) * Math.PI / 180;
   ears.forEach(e => e.scale.set(LOOK.ear_width, LOOK.ear, 1));
 }
 function applyLook() {
@@ -1685,6 +2142,9 @@ function applyLook() {
   applyTransforms();
   buildHat(LOOK.hat);
   buildAcc(LOOK.acc, LOOK.acc_color);   // after tail recolor, so rings win
+  setSkin(LOOK.skin);
+  recolorSkin();
+  classicFitBox = null;                 // hat / accessory may have changed his outline
 }
 let applyTimer = null;
 function scheduleApplyLook() {          // coalesce color-picker input storms
@@ -1698,6 +2158,7 @@ function applyQAOverrides() {
   if (PARAMS.get('hat')) LOOK.hat = PARAMS.get('hat');
   if (PARAMS.get('acc')) LOOK.acc = PARAMS.get('acc');
   if (PARAMS.get('acccolor')) LOOK.acc_color = '#' + PARAMS.get('acccolor');
+  if (PARAMS.get('skin')) LOOK.skin = PARAMS.get('skin');     // ?skin=cartoon%20fur
 }
 
 let lastLocalEdit = 0;   // set by the 🎨 Studio panel; poll defers to it
@@ -1741,9 +2202,20 @@ async function pollState() {
   pill.textContent = STATE_TEXT[voiceState] || STATE_TEXT.unknown;
   pill.style.borderColor = STATE_GLOW[voiceState] || '#3a5f6f';
 }
+/* Don't show him until we know which Catbot to show. Otherwise a load runs
+   through default classic → saved colours → (skin downloads) → fur skin. */
+let lookReady = false;
+cat.visible = false;
+function revealWhenReady() {
+  if (cat.visible || !lookReady) return;
+  const want = SKINS[skinKind];
+  if (want && skinLoading && !(skin && skin.url === want)) return;   // skin still coming
+  cat.visible = true;
+}
+setTimeout(() => { lookReady = true; cat.visible = true; }, 10000);   // never stay hidden
 applyQAOverrides();
 applyLook();
-pollLook(); pollState();
+pollLook().finally(() => { lookReady = true; }); pollState();
 setInterval(pollLook, 3000);
 setInterval(pollState, 100);   // ~10x/sec so the pill + mouth track the voice
 
@@ -1764,7 +2236,7 @@ function saveLook() {
       body: JSON.stringify(LOOK) }).catch(() => {});
   }, 250);          // debounce slider drags into one write
 }
-const CHEAP_KEYS = ['width', 'height', 'ear', 'ear_width', 'pupil'];
+const CHEAP_KEYS = ['width', 'height', 'ear', 'ear_width', 'pupil', 'turn', 'pet_scale'];
 function studioEdit(key, value) {
   LOOK[key] = value;
   // sliders update live at full frame rate; colors/hats/accessories rebuild
@@ -1785,6 +2257,7 @@ function buildStudio() {
     <div class="srow"><label>Ears ↕</label><input type="range" id="stEar" min=".5" max="1.8" step=".05"></div>
     <div class="srow"><label>Ears ↔</label><input type="range" id="stEarW" min=".6" max="1.6" step=".05"></div>
     <div class="srow"><label>Pupils</label><input type="range" id="stPup" min=".4" max="1.8" step=".05"></div>
+    <div class="srow"><label>Skin</label><select id="stSkin">${Object.keys(SKINS).map(opt).join('')}</select></div>
     <div class="srow"><label>Hat</label><select id="stHat">${HATS.map(opt).join('')}</select></div>
     <div class="srow"><label>Extra</label><select id="stAcc">${ACCS.map(opt).join('')}</select></div>
     <div class="srow"><label>Voice</label><select id="stVoice">${VOICES.map(opt).join('')}</select></div>
@@ -1800,7 +2273,7 @@ function buildStudio() {
   bind('stW', 'width', true); bind('stH', 'height', true);
   bind('stEar', 'ear', true); bind('stEarW', 'ear_width', true);
   bind('stPup', 'pupil', true);
-  bind('stHat', 'hat'); bind('stAcc', 'acc');
+  bind('stHat', 'hat'); bind('stAcc', 'acc'); bind('stSkin', 'skin');
   document.getElementById('stVoice').onchange = (e) => {
     fetch('/api/voice', { method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -1809,7 +2282,7 @@ function buildStudio() {
   document.getElementById('stReset').onclick = () => {
     Object.assign(LOOK, { fur: '#9a7bd8', eye: '#b388ff', width: 1, height: 1,
       ear: 1, ear_width: 1, pupil: 1, hat: 'none',
-      acc: 'none', acc_color: '#2affd5' });
+      acc: 'none', acc_color: '#2affd5', skin: LOOK.skin });
     applyLook(); saveLook(); syncStudioInputs();
   };
   document.getElementById('stClose').onclick = () => studio.hidden = true;
@@ -1825,15 +2298,92 @@ function syncStudioInputs() {
   set('stFur', LOOK.fur); set('stEye', LOOK.eye); set('stNeon', LOOK.acc_color);
   set('stW', LOOK.width); set('stH', LOOK.height);
   set('stEar', LOOK.ear); set('stEarW', LOOK.ear_width); set('stPup', LOOK.pupil);
-  set('stHat', LOOK.hat); set('stAcc', LOOK.acc);
+  set('stHat', LOOK.hat); set('stAcc', LOOK.acc); set('stSkin', LOOK.skin);
 }
 function toggleStudio() {
+  /* desktop pet: the Studio opens as its own window beside him (the 380px pet
+     window is far too small to hold it without squishing + scrolling) */
+  if (PET_MODE && window.catbotPet?.openStudio) return window.catbotPet.openStudio();
   if (!studio.innerHTML) buildStudio();
   studio.hidden = !studio.hidden;
 }
 document.getElementById('btnStudio').onclick = toggleStudio;
 window.catbotActions.customize = toggleStudio;
 if (PARAMS.has('studio')) toggleStudio();   // QA: open the panel on load
+
+/* the desktop Studio window previews edits instantly through Electron IPC
+   (main.js → executeJavaScript) instead of waiting for the 3 s look poll */
+window.catbotApplyLook = (changes) => {
+  Object.assign(LOOK, changes);
+  lastLocalEdit = Date.now();
+  if (Object.keys(changes).every(k => CHEAP_KEYS.includes(k))) applyTransforms();
+  else scheduleApplyLook();
+};
+/* turn him around on the desktop: mouse wheel, or Shift+drag (a plain drag
+   still moves the pet window — see pet-electron/preload.js) */
+if (PET_MODE) {
+  const turnBy = (deg) => {
+    LOOK.turn = Math.round((((+LOOK.turn || 0) + deg) % 360 + 540) % 360 - 180);
+    applyTransforms(); saveLook();
+  };
+  canvas.addEventListener('wheel', e => { e.preventDefault(); turnBy(e.deltaY * .12); },
+                          { passive: false });
+  canvas.addEventListener('pointermove', e => {
+    if (e.shiftKey && (e.buttons & 1)) turnBy(e.movementX * .6);
+  });
+}
+
+/* ---- desktop pet: keep his whole outline inside the window ----
+   Turned sideways he's far longer than he is wide, so a fixed camera cut his
+   nose/tail off. Each frame: project the corners of his outline box, and ease
+   the camera back along its view line until every corner sits inside 90% of
+   the frame. Facing front it settles back to the normal framing (never closer). */
+const petCam = PET_MODE ? {
+  target: controls.target.clone(),
+  dir: camera.position.clone().sub(controls.target).normalize(),
+  base: camera.position.distanceTo(controls.target),
+} : null;
+if (petCam) { petCam.dist = petCam.base; petCam.ox = 0; }
+/* classic cat's outline in cat space; measured lazily, reset by applyLook
+   (hats / accessories change it). Only the procedural parts count — the
+   hidden skin would otherwise inflate it. */
+const _corner = new THREE.Vector3(), _fitM = new THREE.Matrix4();
+function keepPetInFrame(dt) {
+  if (!petCam) return;
+  const onSkin = !!(skin && skinRoot.visible && skin.fitBox);
+  let box, toWorld;
+  if (onSkin) { box = skin.fitBox; toWorld = skinRoot.matrixWorld; }
+  else {
+    if (!classicFitBox) {
+      cat.updateMatrixWorld(true);
+      classicFitBox = new THREE.Box3();
+      cat.children.forEach(c => { if (c !== skinRoot) classicFitBox.expandByObject(c); });
+      classicFitBox.applyMatrix4(_fitM.copy(cat.matrixWorld).invert());
+    }
+    box = classicFitBox; toWorld = cat.matrixWorld;
+  }
+  camera.updateMatrixWorld();
+  /* centre on his midline: halfway between head and hips (the body mesh's own
+     box isn't centred — it includes the tail root, which curls to one side) */
+  let cx = new THREE.Vector3().setFromMatrixPosition(cat.matrixWorld).x;
+  if (onSkin && skin.bones.spine006 && skin.bones.hips_main) {
+    cx = (skin.bones.spine006.getWorldPosition(_corner).x +
+          skin.bones.hips_main.getWorldPosition(_corner).x) / 2;
+  }
+  let m = 0;
+  for (let i = 0; i < 8; i++) {
+    _corner.set(i & 1 ? box.max.x : box.min.x, i & 2 ? box.max.y : box.min.y,
+                i & 4 ? box.max.z : box.min.z).applyMatrix4(toWorld).project(camera);
+    m = Math.max(m, Math.abs(_corner.x), Math.abs(_corner.y));   // fit everything, tail included
+  }
+  /* slide sideways to keep him centred (he turns about his chest, so a turned
+     tail swings him off to one side) */
+  petCam.ox += (cx - petCam.ox) * Math.min(1, dt * 6);
+  const want = clamp(petCam.dist * m / .9, petCam.base, petCam.base * 3);    // ≤90% of the frame: a margin all round
+  petCam.dist += (want - petCam.dist) * Math.min(1, dt * 6);
+  controls.target.copy(petCam.target); controls.target.x += petCam.ox;
+  camera.position.copy(controls.target).addScaledVector(petCam.dir, petCam.dist);
+}
 
 /* ============================================================ animation */
 const clock = new THREE.Clock();
@@ -1846,6 +2396,7 @@ let zzzAt = 0;
 
 function animate() {
   requestAnimationFrame(animate);
+  revealWhenReady();
   const dt = Math.min(clock.getDelta(), .05);
   const t = clock.elapsedTime;
   const sleeping = ['asleep', 'off', 'loading'].includes(voiceState);
@@ -1943,7 +2494,8 @@ function animate() {
     }
     mouthLevel += (level - mouthLevel) * Math.min(1, dt * 32);   // smooth to 60fps
     mouthOpen.scale.set(1, .12 + mouthLevel * 1.15, 1);
-  }
+  } else mouthLevel += (0 - mouthLevel) * Math.min(1, dt * 12);
+  updateSkin(t, dt, sleeping, trackX, trackY, purring, speakingNow ? mouthLevel : 0);
 
   /* tail: curled around the side on the ground, tip lazily swishing */
   const sway = Math.sin(t * 1.4) * .12 + petPulse * Math.sin(t * 9) * .3;
@@ -2048,6 +2600,7 @@ function animate() {
   /* whole-cat idle bob (subtle — he sits on the ground now) */
   cat.position.y = Math.sin(t * 1.1) * .02 + petPulse * .05;
 
+  keepPetInFrame(dt);
   controls.update();
   renderer.render(scene, camera);
 }

@@ -11,6 +11,7 @@ const { contextBridge, ipcRenderer } = require('electron');
 
 contextBridge.exposeInMainWorld('catbotPet', {
   openChat: () => ipcRenderer.send('open-chat'),
+  openStudio: () => ipcRenderer.send('open-studio'),
 });
 
 window.addEventListener('DOMContentLoaded', () => {
@@ -23,6 +24,8 @@ window.addEventListener('DOMContentLoaded', () => {
     // their own pointer interactions — dragging a slider used to drag the
     // whole window along with it
     if (e.target.closest?.('#studio, button, input, select, a, #status')) return;
+    // Shift+drag turns him around (handled by the page), so don't move the window
+    if (e.shiftKey) return;
     dragging = true;
     lastX = e.screenX; lastY = e.screenY;
   }, true);

@@ -204,7 +204,8 @@ LOOK_FILE = ROOT / "catbot_look.json"
 # each only writes the keys it knows plus whatever was already saved.
 DEFAULT_LOOK = {"fur": "#b8bfd8", "eye": "#3fdc84", "width": 1.0, "height": 1.0,
                 "ear": 1.0, "ear_width": 1.0, "pupil": 1.0, "hat": "none",
-                "acc": "none", "acc_color": "#2affd5"}
+                "acc": "none", "acc_color": "#2affd5", "skin": "classic",
+                "turn": 0, "pet_scale": 100}
 
 # voice selection is persisted here; catbot_ears.py polls GET /api/voice and
 # applies changes to the live engine (the pet's old right-click voice menu
