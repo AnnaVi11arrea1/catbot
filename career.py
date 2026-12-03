@@ -70,7 +70,7 @@ DEFAULT_PROFILE = {
 }
 
 # statuses an application moves through
-LIVE = ("approved", "applying", "waiting_click", "submitted", "needs_you",
+LIVE = ("approved", "applying", "waiting_click", "in_tab", "submitted", "needs_you",
         "manual")
 SENT = ("submitted", "manual")
 
@@ -879,6 +879,18 @@ def decode_upload(data_b64: str) -> bytes:
 HIMALAYAS_MCP = DIR / "himalayas-mcp.json"
 APPLY_LINKS = DIR / "apply_links.json"
 _HIM_RX = re.compile(r"himalayas\.app/companies/([\w-]+)/jobs/([\w-]+)")
+
+
+def cached_apply_link(job_url: str) -> str:
+    """The employer link a past himalayas_apply_link() call saved, or ''.
+    Instant (no Claude call) — used when opening a job in Anna's own tab."""
+    m = _HIM_RX.search(job_url or "")
+    if not m:
+        return ""
+    try:
+        return json.loads(APPLY_LINKS.read_text(encoding="utf-8")).get(f"{m[1]}/{m[2]}", "")
+    except Exception:
+        return ""
 
 
 def himalayas_apply_link(job_url: str) -> str:

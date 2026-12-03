@@ -430,9 +430,11 @@ def main() -> None:
             ats = ats_of(page.url)
 
             # land on the actual application form
-            if ats == "lever" and not page.url.rstrip("/").endswith("/apply"):
-                page.goto(page.url.split("?")[0].rstrip("/") + "/apply",
-                          wait_until="domcontentloaded")
+            # compare WITHOUT the query string: ".../apply?lever-source=x" is
+            # already the form (checking the raw URL made ".../apply/apply")
+            base = page.url.split("?")[0].split("#")[0].rstrip("/")
+            if ats == "lever" and not base.endswith("/apply"):
+                page.goto(base + "/apply", wait_until="domcontentloaded")
             elif ats == "ashby" and "/application" not in page.url:
                 page.goto(page.url.split("?")[0].rstrip("/") + "/application",
                           wait_until="domcontentloaded")

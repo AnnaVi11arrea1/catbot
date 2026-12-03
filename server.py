@@ -22,6 +22,7 @@ import shutil
 import subprocess
 import sys
 import threading
+import urllib.parse
 from pathlib import Path
 from datetime import datetime, timedelta
 
@@ -1886,18 +1887,80 @@ async def career_app_edit(app_id: str, req: dict):
 
 @app.post("/api/career/apps/{app_id}/approve")
 async def career_approve(app_id: str):
+    """Approve → the Playwright bot fills it in its own window."""
+    return _approve(app_id, tab=False)
+
+
+@app.post("/api/career/apps/{app_id}/tab")
+async def career_approve_tab(app_id: str):
+    """Approve → Anna's own Chrome tab; the NEURAL//LINKS extension fills it
+    (see /api/career/ext/active). Nothing is submitted for her."""
+    return _approve(app_id, tab=True)
+
+
+def _approve(app_id: str, tab: bool):
     a = career_mod.get_app(app_id)
     if not a:
         return JSONResponse({"error": "not found"}, 404)
-    if a.get("status") not in ("ready", "failed", "skipped"):
+    retry = a.get("status") in RETRYABLE
+    if a.get("status") not in ("ready", "failed", "skipped") and not retry:
         return JSONResponse({"error": f"it's already {a.get('status')}"}, 409)
+    if retry and _apply_proc["app_id"] == app_id and _apply_proc["proc"] is not None:
+        # the old run is still holding its window open for this app — close it
+        # so the new run starts clean (its last report is folded below)
+        _apply_proc["proc"].terminate()
+        _apply_proc["proc"].wait(timeout=10)
+        _apply_proc.update(proc=None, app_id="")
+        career_mod.get_app(app_id)                   # fold any final report
     p = career_mod.load_profile()
-    if career_mod.approved_today() >= int(p.get("daily_limit", 5)):
+    # a retry was already counted when first approved — don't count it twice
+    if not retry and career_mod.approved_today() >= int(p.get("daily_limit", 5)):
         return JSONResponse({"error": f"that's {p.get('daily_limit', 5)} today "
                                       "already — this one can go tomorrow"}, 409)
-    career_mod.update_app(app_id, status="approved", approved_at=career_mod._now(),
-                          detail="queued — the browser opens in a moment")
+    approved_at = a.get("approved_at") if retry else career_mod._now()
+    if tab:
+        career_mod.update_app(app_id, status="in_tab", approved_at=approved_at,
+                              tab_at=career_mod._now(),
+                              detail="Open in your Chrome tab — NEURAL//LINKS fills "
+                                     "the form; you check it and click submit.")
+        url = (a.get("job") or {}).get("url", "")
+        return {"ok": True, "url": career_mod.cached_apply_link(url) or url}
+    else:
+        career_mod.update_app(app_id, status="approved", approved_at=approved_at,
+                              detail="queued — the browser opens in a moment")
     return {"ok": True}
+
+
+# "Try again" from the preview: the bot already ran (or got stuck) on these
+RETRYABLE = ("needs_you", "waiting_click", "applying", "approved", "in_tab")
+
+
+@app.get("/api/career/ext/active")
+async def career_ext_active():
+    """For the NEURAL//LINKS extension: the job Anna is applying to in her own
+    tab, plus what to type. Served on the plain-http twin (127.0.0.1:8801)
+    too, so the extension needn't trust the self-signed cert."""
+    apps = [a for a in career_mod.load_apps() if a.get("status") == "in_tab"]
+    if not apps:
+        return {"app": None}
+    a = max(apps, key=lambda a: a.get("tab_at") or a.get("approved_at") or "")
+    p = career_mod.load_profile()
+    if a.get("use_tailored") and a.get("tailored"):
+        res = {"kind": "draft", "file": a["tailored"]["file"]}
+    else:
+        r = next((r for r in career_mod.load_resumes()
+                  if r["id"] == a.get("resume_id")), None)
+        res = {"kind": "resume", "file": r["file"]} if r else None
+    j = a.get("job") or {}
+    return {
+        "app": {"id": a["id"], "title": j.get("title", ""), "org": j.get("org", ""),
+                "url": j.get("url", ""), "cover_letter": a.get("cover_letter", ""),
+                "easy_apply": bool(j.get("easy_apply"))},
+        "contact": p.get("contact", {}) | {"full_name": career_mod.full_name(p)},
+        "work_auth": p.get("work_auth", {}),
+        "resume": res and res | {
+            "url": f"/api/career/file/{res['kind']}/{urllib.parse.quote(res['file'])}"},
+    }
 
 
 @app.post("/api/career/apps/{app_id}/{action}")
