@@ -10,3 +10,4 @@ kokoro-onnx
 pystray
 pillow
 pywebview
+discord.py>=2.4           # Zoobotz connector (catbot_discord.py)

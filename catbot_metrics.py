@@ -20,9 +20,13 @@ DSN = os.getenv("SENTRY_DSN", "").split("#")[0].strip()
 ENABLED = bool(DSN)
 
 
-def init_process(component: str) -> bool:
+def init_process(component: str, local_variables: bool = True) -> bool:
     """Initialize Sentry for a non-web Catbot process. Tracing is off — these
-    processes serve no requests, so metrics and errors are the whole point."""
+    processes serve no requests, so metrics and errors are the whole point.
+
+    local_variables=False keeps stack-frame variables out of error reports.
+    Use it where locals hold other people's words (the Discord bot's chat
+    history and prompts), so a crash report can never carry their messages."""
     if not ENABLED:
         return False
     try:
@@ -33,6 +37,7 @@ def init_process(component: str) -> bool:
             in ("1", "true", "yes"),
             enable_logs=True,
             traces_sample_rate=0.0,
+            include_local_variables=local_variables,
         )
         sentry_sdk.set_tag("catbot.component", component)
         logger.info(f"Sentry enabled for '{component}' (metrics + errors)")
