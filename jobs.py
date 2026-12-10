@@ -152,6 +152,17 @@ def delete_job(job_id: str) -> bool:
     return True
 
 
+def forget_url(url: str) -> None:
+    """Tombstone a URL without a stored listing (it may have expired already),
+    so the hunt never brings it back."""
+    if not url:
+        return
+    data = _load()
+    if url not in data["deleted_urls"]:
+        data["deleted_urls"] = (data["deleted_urls"] + [url])[-500:]
+        _save(data)
+
+
 def import_jobs(jobs: list[dict], source: str = "extension") -> int:
     """Accept jobs from Anna's Job Seeker browser extension (its cloud-sync
     payload shape: title/company/location/url/...). Returns how many were new."""

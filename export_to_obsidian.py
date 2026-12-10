@@ -8,6 +8,7 @@ Creates <vault>/Catbot/Build & Usage/ with:
     03 — Experiments To Try    ready-to-paste changes for before/after test runs
     04 — Learning & Reasoning  how he learns from every interaction
     05 — Speech Recognition    how he hears you + how to train him on your voice
+    (06 — Discord (Zoobotz) is hand-written; this script only links it)
     Codebase/                  every source file embedded as markdown
 
 Re-run any time:  venv\\Scripts\\python.exe export_to_obsidian.py
@@ -27,6 +28,7 @@ CODE = DEST / "Codebase"
 
 FILES = [
     ("server.py", "python", "FastAPI brain: chat, learning/reflection, council, agent tasks, skills, publishing"),
+    ("catbot_discord.py", "python", "Zoobotz Discord connector: locked-down zoo persona, no tools (see 06 — Discord)"),
     ("providers.py", "python", "Model adapters: Ollama, Anthropic, OpenAI, Gemini, custom"),
     ("obsidian_store.py", "python", "Shared memory + transcripts + publishing into this very vault"),
     ("youtube_watch.py", "python", "Live-watch: detect when a YouTube channel goes live (no API key)"),
@@ -100,6 +102,8 @@ agent missions, and a shared brain in this very vault (`Catbot/Shared Memory`).
 - [[04 — Learning & Reasoning]] — how Catbot learns from every interaction
 - [[05 — Speech Recognition & Hearing]] — how he hears you, and how to train
   him on your voice
+- [[06 — Discord (Zoobotz)]] — Catbot on the Zoobotz Discord server: setup,
+  safety, kill switch, bot registration
 - [[Codebase/Codebase|Codebase]] — the full source, embedded and searchable
 
 ## Before/after test runs (the 60-second version)

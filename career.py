@@ -32,6 +32,7 @@ import io
 import json
 import logging
 import re
+import shutil
 import threading
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -46,11 +47,12 @@ RESUME_DIR = DIR / "resumes"
 DRAFT_DIR = DIR / "drafts"
 RUN_DIR = DIR / "runs"
 SHOT_DIR = DIR / "shots"
+SENT_DIR = DIR / "sent"          # frozen copy of what went out, per app
 PROFILE_FILE = DIR / "profile.json"
 RESUMES_FILE = DIR / "resumes.json"
 APPS_FILE = DIR / "apps.json"
 
-for _d in (DIR, RESUME_DIR, DRAFT_DIR, RUN_DIR, SHOT_DIR):
+for _d in (DIR, RESUME_DIR, DRAFT_DIR, RUN_DIR, SHOT_DIR, SENT_DIR):
     _d.mkdir(parents=True, exist_ok=True)
 
 _lock = threading.RLock()
@@ -302,6 +304,25 @@ def update_app(app_id: str, **fields) -> dict | None:
                 _save_apps(apps)
                 return a
     return None
+
+
+# a pick can be deleted (job gone, not worth it) unless it was sent — the
+# work-search log must keep those — or the bot is working on it right now
+UNDELETABLE = ("approved", "applying") + SENT
+
+
+def delete_app(app_id: str) -> dict | None:
+    """Remove a pick and its drafts. Returns the removed app (for its URL)."""
+    with _lock:
+        apps = load_apps()
+        a = next((x for x in apps if x["id"] == app_id), None)
+        if a is None:
+            return None
+        _save_apps([x for x in apps if x["id"] != app_id])
+    for f in [RUN_DIR / f"{app_id}.json", *DRAFT_DIR.glob(f"{app_id}*")]:
+        f.unlink(missing_ok=True)
+    shutil.rmtree(SENT_DIR / app_id, ignore_errors=True)
+    return a
 
 
 def approved_today(apps: list[dict] | None = None) -> int:
@@ -808,8 +829,8 @@ def html_to_pdf(html_doc: str, out: Path, one_page: bool = False) -> None:
         b.close()
 
 
-def cover_letter_pdf(app: dict) -> Path:
-    """Some forms want the cover letter as a FILE. Render the approved text."""
+def cover_letter_pdf(app: dict, out_dir: Path | None = None) -> Path:
+    """Some forms want the cover letter as a FILE. Render the saved text."""
     p = load_profile()
     body = "".join(f"<p>{_esc(par)}</p>" for par in
                    re.split(r"\n\s*\n", app.get("cover_letter", "")) if par.strip())
@@ -822,9 +843,42 @@ def cover_letter_pdf(app: dict) -> Path:
            f"{_esc(p['contact'].get('email'))} · {_esc(p['contact'].get('phone'))}"
            f"</div>{body}</body></html>")
     base = re.sub(r"[^A-Za-z0-9]+", "_", f"{full_name(p) or 'cover'}_cover_letter")
-    out = DRAFT_DIR / f"{app['id']}-{base}.pdf"
+    out = (out_dir / f"{base}.pdf") if out_dir else DRAFT_DIR / f"{app['id']}-{base}.pdf"
     html_to_pdf(doc, out)
     return out
+
+
+def resume_in_use(app: dict) -> Path | None:
+    """The résumé file this application sends: the tailored draft if chosen."""
+    if app.get("use_tailored") and app.get("tailored"):
+        return DRAFT_DIR / app["tailored"]["file"]
+    return resume_path(app.get("resume_id", ""))
+
+
+def snapshot_sent(app_id: str) -> dict | None:
+    """Freeze a copy of the résumé + cover letter going out with this
+    application into career/sent/<id>/, so the work-search log can link to
+    exactly what was sent even if the library résumé is later replaced or the
+    draft is redone. Re-running it (a retry, "I submitted it") refreshes the
+    copy. Blocking (renders a PDF with Playwright): call via asyncio.to_thread."""
+    app = get_app(app_id)
+    if not app:
+        return None
+    out = SENT_DIR / app_id
+    if out.exists():
+        shutil.rmtree(out)
+    out.mkdir(parents=True)
+    sent = {"at": _now(), "resume": "", "cover": "",
+            "cover_letter": app.get("cover_letter", "")}
+    src = resume_in_use(app)
+    if src and src.is_file():
+        name = src.name[len(app_id) + 1:] if src.name.startswith(app_id + "-") else src.name
+        shutil.copy2(src, out / name)
+        sent["resume"] = name
+    if (app.get("cover_letter") or "").strip():
+        sent["cover"] = cover_letter_pdf(app, out_dir=out).name
+    update_app(app_id, sent=sent)
+    return sent
 
 
 # -------------------------------------------------------- the log (IDES) --

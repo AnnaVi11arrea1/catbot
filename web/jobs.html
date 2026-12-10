@@ -119,6 +119,7 @@
   .desc { white-space: pre-wrap; font-size: .85em; line-height: 1.5; color: #cfd3ee; }
   .box { border: 1px solid var(--border); border-radius: 12px; padding: 10px 12px; font-size: .86em; line-height: 1.45; }
   .box.warn { border-color: var(--gold); color: var(--gold); }
+  button.warn { border-color: var(--gold); color: var(--gold); }
   .box.good { border-color: rgba(80,250,123,.5); }
   .lbl { font-size: .72em; text-transform: uppercase; letter-spacing: 1.5px; color: var(--dim); }
   .sheet footer { display: flex; gap: 8px; flex-wrap: wrap; padding: 12px 18px;
@@ -448,7 +449,10 @@ function renderPicks() {
           ${j.salary ? `<span class="badge pay">${esc(j.salary)}</span>` : ''}</div>
         <div class="row2"><b>${esc(j.org)}</b> ${j.posted ? '· posted ' + esc(ago(j.posted)) : ''}</div>
         <div class="snippet">${esc(a.detail && a.status !== 'ready' ? a.detail : a.why)}</div>
-        <button class="review" style="align-self:flex-start">${a.status === 'ready' ? 'Review ▸' : 'Open ▸'}</button>
+        <div style="display:flex;gap:6px;align-items:center">
+          <button class="review">${a.status === 'ready' ? 'Review ▸' : 'Open ▸'}</button>
+          ${DELETABLE.includes(a.status) ? `<button class="del" title="Delete this pick (job's gone or not worth it)">🗑</button>` : ''}
+        </div>
       </div>`;
     }
     html += '</div>';
@@ -456,8 +460,28 @@ function renderPicks() {
   $('picks').innerHTML = html || `<div class="grid"><div class="empty">No picks yet.
     ${CAREER.resumes.some(r => r.kind === 'resume') ? 'Press ✨ Find today\'s picks — or ➕ any listing.'
       : 'Add your résumés in the Résumés tab first.'}</div></div>`;
-  $('picks').querySelectorAll('.card').forEach(el =>
-    el.querySelector('.review').onclick = () => openPreview(el.dataset.id));
+  $('picks').querySelectorAll('.card').forEach(el => {
+    el.querySelector('.review').onclick = () => openPreview(el.dataset.id);
+    const del = el.querySelector('.del');
+    if (del) del.onclick = () => deletePick(el.dataset.id, del);
+  });
+}
+// statuses a pick can be deleted from (sent ones stay for the work-search log)
+const DELETABLE = ['ready', 'drafting', 'needs_you', 'waiting_click', 'in_tab', 'skipped', 'failed'];
+// two clicks: 🗑 → "Delete?" (3 s to confirm) → gone. No pop-up dialog.
+async function deletePick(id, btn) {
+  if (!btn.dataset.armed) {
+    btn.dataset.armed = '1'; btn.textContent = 'Delete?'; btn.classList.add('warn');
+    setTimeout(() => { if (btn.isConnected) { delete btn.dataset.armed; btn.textContent = '🗑'; btn.classList.remove('warn'); } }, 3000);
+    return;
+  }
+  btn.disabled = true;
+  try {
+    await api(`/api/career/apps/${id}`, {method: 'DELETE'});
+    toast("Deleted — it won't come back in future hunts.");
+    if (openId === id) closePreview();
+  } catch (e) { btn.disabled = false; }
+  loadCareer(); load();
 }
 $('proposeBtn').onclick = async () => {
   await api('/api/career/propose', {method: 'POST', body: {}});
@@ -476,6 +500,12 @@ function openPreview(id) {
   const noBot = /dice|linkedin|indeed/.test(host) || j.easy_apply;
   const auth = p.work_auth || {};
   const editable = ['ready', 'failed', 'skipped', 'drafting'].includes(a.status);
+  // the letter stays editable until it's handed to the bot or sent; in your
+  // own tab NEURAL//LINKS reads the saved version when it fills
+  const coverEditable = editable || ['in_tab', 'needs_you', 'waiting_click'].includes(a.status);
+  const isSent = ['submitted', 'manual'].includes(a.status);
+  const letterShown = (isSent && a.sent && a.sent.cover_letter) || a.cover_letter || '';
+  const sentLinks = isSent ? sentLinksHtml(a) : '';
   const resOpts = resumes.map(r =>
     `<option value="${esc(r.id)}" ${!a.use_tailored && r.id === a.resume_id ? 'selected' : ''}>${esc(r.name)} (${esc(r.modified)})</option>`).join('')
     + (a.tailored ? `<option value="__tailored" ${a.use_tailored ? 'selected' : ''}>✍ Tailored for this job (${esc(a.tailored.created)})</option>` : '');
@@ -514,14 +544,24 @@ function openPreview(id) {
         ${a.use_tailored && a.tailored && (a.tailored.flags || []).length ? `<div class="box warn">🔍 The tailored résumé
           has claims Catbot couldn't verify — open the PDF and check:<ul style="margin:6px 0 0 18px">
           ${a.tailored.flags.map(f => `<li>${esc(f)}</li>`).join('')}</ul></div>` : ''}
-        <div class="lbl">Cover letter <span style="text-transform:none;letter-spacing:0">(edit freely — saved automatically)</span></div>
+        ${sentLinks ? `<div class="box good">📎 Sent with this application: ${sentLinks}</div>` : ''}
+        <div class="lbl">Cover letter <span style="text-transform:none;letter-spacing:0">${coverEditable
+          ? '(edit it, then 💾 Save. The saved version is what gets sent.)' : isSent ? '(the version that was sent)' : '(locked while Catbot applies)'}</span></div>
         ${(a.flags || []).length ? `<div class="box warn">🔍 <b>Catbot couldn't verify these claims</b> against
           your résumés — edit them out, or keep them only if they're true (then add them to your knowledge lake):
           <ul style="margin:6px 0 0 18px">${a.flags.map(f => `<li>${esc(f)}</li>`).join('')}</ul></div>`
           : (a.cover_letter ? `<div class="box good" style="font-size:.8em">🔍 Fact-check: every claim matches your résumés.</div>` : '')}
-        <textarea id="mCover" rows="14" ${editable ? '' : 'readonly'}>${esc(a.cover_letter)}</textarea>
+        <textarea id="mCover" rows="14" ${coverEditable ? '' : 'readonly'}>${esc(letterShown)}</textarea>
+        ${coverEditable ? `<div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center">
+          <button id="mSave" class="go">💾 Save</button>
+          <span class="note" id="mSaved">${a.cover_saved_at ? 'your edit, saved ' + esc(a.cover_saved_at) : a.cover_letter ? "Catbot's draft" : ''}</span>
+          <span style="flex:1"></span>
+          ${a.cover_draft != null && a.cover_draft !== a.cover_letter ? `<button id="mRevert" title="Put Catbot's original draft back">↺ Catbot's original</button>` : ''}
+          ${a.cover_letter ? `<button id="mCoverPdf" title="Save, then open the saved letter as a PDF (for sites where you upload it)">📄 PDF</button>` : ''}
+        </div>` : ''}
         ${editable ? `<div style="display:flex;gap:6px"><button id="mRedraft">↻ Redraft cover letter</button>
-          <button id="mRecheck">🔍 Re-check my edits</button></div>` : ''}
+          <button id="mRecheck">🔍 Re-check my edits</button></div>`
+          : coverEditable ? `<div style="display:flex;gap:6px"><button id="mRecheck">🔍 Re-check my edits</button></div>` : ''}
         <div class="lbl">What Catbot will type into the form</div>
         <div class="box" style="font-size:.82em">
           ${esc(c.first_name)} ${esc(c.last_name)} · ${esc(c.email)} · ${esc(c.phone)} · ${esc(c.city)}, ${esc(c.state)}<br>
@@ -538,6 +578,7 @@ function openPreview(id) {
       ${editable ? `<button id="mApprove" style="opacity:.6;font-size:.8em" title="Separate, signed-out browser window that Catbot controls (it submits on Greenhouse/Lever/Ashby/Workable)">🤖 Bot window (not signed in)</button>` : ''}
       <span style="flex:1"></span>
       <button id="mManual">🙋 I applied myself</button>
+      ${DELETABLE.includes(a.status) ? `<button id="mDelete" title="Delete this pick (job's gone or not worth it)">🗑 Delete</button>` : ''}
       ${a.status === 'skipped' ? `<button id="mUnskip">↩ Un-skip</button>` : ''}
       ${editable && a.status !== 'skipped' ? `<button id="mSkip">⏭ Skip</button>` : ''}
       ${['needs_you', 'waiting_click', 'in_tab'].includes(a.status) ? `<button id="mDone">✅ I submitted it</button>` : ''}
@@ -549,8 +590,35 @@ function openPreview(id) {
   const on = (id, fn) => { const el = $(id); if (el) el.onclick = fn; };
   on('mClose', closePreview);
   const cover = $('mCover');
-  cover.onblur = () => editable && api(`/api/career/apps/${id}`, {method: 'POST', body: {cover_letter: cover.value}})
-    .then(() => { a.cover_letter = cover.value; });
+  // Save: one shared path for the button, Ctrl+S, leaving the box, and every
+  // "approve / open in my tab" (so what's sent is always the saved text)
+  const saveCover = async (announce = false) => {
+    if (!coverEditable) return;
+    if (cover.value === a.cover_letter) { if (announce) toast('Already saved ✓'); return; }
+    const text = cover.value;
+    const r = await api(`/api/career/apps/${id}`, {method: 'POST', body: {cover_letter: text}});
+    if (a.cover_draft == null) a.cover_draft = a.cover_letter;
+    a.cover_letter = text; a.cover_saved_at = r.cover_saved_at;
+    const s = $('mSaved'); if (s) s.textContent = 'your edit, saved ' + (r.cover_saved_at || 'just now');
+    if (announce) toast(a.status === 'in_tab'
+      ? 'Saved ✓ If NEURAL//LINKS already filled the form, have it fill again to pick this up.'
+      : 'Saved ✓ This is the version that gets sent.', 6000);
+  };
+  cover.oninput = () => { const s = $('mSaved'); if (s) s.textContent = '● unsaved changes'; };
+  cover.onblur = () => saveCover().catch(() => {});
+  cover.onkeydown = e => {
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') { e.preventDefault(); saveCover(true).catch(() => {}); }
+  };
+  on('mSave', () => saveCover(true).catch(() => {}));
+  on('mRevert', async () => {
+    cover.value = a.cover_draft;
+    try { await saveCover(); toast("Catbot's original is back (and saved)."); openPreview(id); } catch (e) {}
+  });
+  on('mCoverPdf', async () => {
+    const w = window.open('about:blank', '_blank');     // inside the click, or the popup blocker eats it
+    try { await saveCover(); if (w) w.location.href = `/api/career/apps/${id}/cover.pdf?v=${Date.now()}`; }
+    catch (e) { if (w) w.close(); }
+  });
   const res = $('mRes');
   if (res) res.onchange = () => {
     const body = res.value === '__tailored' ? {use_tailored: true} : {use_tailored: false, resume_id: res.value};
@@ -572,8 +640,7 @@ function openPreview(id) {
   });
   on('mRecheck', async ev => {
     ev.target.disabled = true; ev.target.classList.add('busy');
-    try { await api(`/api/career/apps/${id}`, {method: 'POST', body: {cover_letter: cover.value}});
-          a.cover_letter = cover.value;
+    try { await saveCover();
           const r = await api(`/api/career/apps/${id}/recheck`, {method: 'POST'});
           a.flags = r.flags; openPreview(id);
           toast(r.flags.length ? `${r.flags.length} claim(s) to look at` : 'All claims check out ✓'); }
@@ -583,8 +650,7 @@ function openPreview(id) {
     const btn = ev && ev.currentTarget;
     if (btn) { if (btn.disabled) return; btn.disabled = true; btn.classList.add('busy'); }
     try {
-      if (action === 'approve' && editable)
-        await api(`/api/career/apps/${id}`, {method: 'POST', body: {cover_letter: cover.value}});
+      if (action === 'approve') await saveCover();
       await api(`/api/career/apps/${id}/${action}`, {method: 'POST'});
       toast(msg); closePreview();
     } catch (e) { /* api() already showed the ⚠ toast */ }
@@ -600,7 +666,7 @@ function openPreview(id) {
     const ext = document.documentElement.dataset.neuralLinks === '1';
     const w = window.open('about:blank', '_blank');
     try {
-      if (editable) await api(`/api/career/apps/${id}`, {method: 'POST', body: {cover_letter: cover.value}});
+      await saveCover();
       const r = await api(`/api/career/apps/${id}/tab`, {method: 'POST'});
       // the server swaps in the employer's own link when it knows it (Himalayas)
       let url = r.url || j.url || '';
@@ -621,6 +687,7 @@ function openPreview(id) {
     } catch (e) { if (w) w.close(); }
     finally { btn.disabled = false; loadCareer(); load(); }
   });
+  on('mDelete', ev => deletePick(id, ev.currentTarget));
   on('mSkip', act('skip', 'Skipped.'));
   on('mUnskip', act('unskip', 'Back in your review pile.'));
   on('mManual', act('manual', 'Logged in your work-search log 📒'));
@@ -705,14 +772,23 @@ $('importBtn').onclick = async () => {
   loadCareer();
 };
 
+// links to the frozen copies in career/sent/ (made on first view for older rows)
+function sentLinksHtml(a) {
+  const s = a.sent || {}, base = `/api/career/sent/${encodeURIComponent(a.id)}`;
+  const res = s.resume !== '' ? `<a href="${base}/resume" target="_blank">résumé</a>` : '';
+  const cov = s.cover !== '' && (a.cover_letter || s.cover) ? `<a href="${base}/cover" target="_blank">cover letter</a>` : '';
+  return [res, cov].filter(Boolean).join(' · ');
+}
+
 // ---------------- log ----------------
 function renderLog() {
   const rows = CAREER.apps.filter(a => ['submitted', 'manual'].includes(a.status));
   $('logTable').innerHTML = rows.length ? `<table><tr><th>Date</th><th>Employer</th><th>Position</th>
-    <th>Method</th><th>Result</th></tr>${rows.map(a => `<tr>
+    <th>Method</th><th>Sent</th><th>Result</th></tr>${rows.map(a => `<tr>
       <td>${esc((a.submitted_at || '').slice(0, 10))}</td><td>${esc(a.job.org)}</td>
       <td><a href="${esc(a.job.url)}" target="_blank">${esc(a.job.title)}</a></td>
       <td>${esc(a.method || 'Online application')}</td>
+      <td style="white-space:nowrap">${sentLinksHtml(a) || '—'}</td>
       <td>${esc(a.result || 'Submitted — awaiting response')}</td></tr>`).join('')}</table>`
     : '<div class="grid"><div class="empty">No applications logged yet.</div></div>';
 }
