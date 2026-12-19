@@ -51,11 +51,11 @@ class Provider:
 
 
 class OllamaProvider(Provider):
-    name = "ollama"
-
-    def __init__(self):
-        self.host = os.getenv("OLLAMA_HOST", "http://localhost:11434")
-        self.default_model = os.getenv("OLLAMA_MODEL", "qwen3:30b")
+    def __init__(self, name: str = "ollama", host: Optional[str] = None,
+                 model: Optional[str] = None):
+        self.name = name
+        self.host = host or os.getenv("OLLAMA_HOST", "http://localhost:11434")
+        self.default_model = model or os.getenv("OLLAMA_MODEL", "qwen3:30b")
 
     async def list_models(self) -> List[str]:
         try:
@@ -238,8 +238,15 @@ class GeminiProvider(Provider):
 def build_providers() -> Dict[str, Provider]:
     """Instantiate every provider; unavailable ones are kept but flagged."""
     providers: Dict[str, Provider] = {}
-    for p in [
-        OllamaProvider(),
+    provider_list = [OllamaProvider()]
+    # Optional second Ollama endpoint — e.g. a beefier PC on the LAN, for
+    # models too large to run on this machine. Opt-in: only appears if set.
+    pc_host = os.getenv("OLLAMA_PC_HOST", "")
+    if pc_host:
+        provider_list.append(OllamaProvider(
+            name="ollama-pc", host=pc_host,
+            model=os.getenv("OLLAMA_PC_MODEL", "qwen3:30b")))
+    for p in provider_list + [
         AnthropicProvider(),
         OpenAICompatProvider(
             "openai", "OPENAI_API_KEY", "OPENAI_MODEL",
