@@ -9,12 +9,15 @@ Catbot is multi-user (users.py): the owner (CATBOT_OWNER_EMAIL, else the first
 allow-list line) keeps every feature and her existing data; every other
 signed-in person is a guest with their own career desk, jobs, sweeps and
 memory, and no access to the owner-only features in OWNER_ONLY below.
+Emails in JOBS_ALLOWLIST_FILE (jobs_users.txt) are jobs-only guests: their
+own data, but only the Jobs page (JOBS_PAGES / JOBS_API below).
 
 The allow-list is a plain text file (one email per line, case-insensitive),
 re-read on every check so Anna can add someone by editing the file — no
 restart needed.
 """
 import os
+import re
 import time
 import logging
 from pathlib import Path
@@ -49,7 +52,24 @@ oauth.register(
 
 # paths reachable without a session — the login/callback dance itself, plus
 # the favicon (browsers request it before any redirect logic runs)
-PUBLIC_PATHS = {"/auth/login", "/auth/callback", "/auth/denied", "/favicon.ico"}
+# the favicon (browsers request it before any redirect logic runs), and
+# robots.txt (crawlers must be able to read the "stay out" rule)
+PUBLIC_PATHS = {"/auth/login", "/auth/callback", "/auth/denied", "/favicon.ico",
+                "/robots.txt"}
+JOBS_ALLOWLIST_FILE = users.JOBS_ALLOWLIST_FILE
+
+# What a jobs-only guest may reach. Everything else is refused, so a new
+# Catbot feature stays closed to them until it's deliberately added here.
+JOBS_PAGES = {"/jobs", "/auth.js", "/icon-192.png", "/icon-512.png",
+              "/manifest.json", "/api/client-config", "/api/me", "/auth/logout"}
+JOBS_API = re.compile(r"^/api/(jobs|career)(/.*)?$")
+JOBS_API_DENY = re.compile(r"^/api/jobs/sync$")
+
+
+def jobs_may(path: str) -> bool:
+    if path in JOBS_PAGES:
+        return True
+    return bool(JOBS_API.match(path)) and not JOBS_API_DENY.match(path)
 
 # Owner-only surfaces: things that act on the owner's own machine, home
 # network, desktop pet, paid API keys or personal accounts. Guests get 403.
@@ -102,7 +122,10 @@ def _load_allowlist() -> set[str]:
 
 
 def is_allowed(email: str) -> bool:
-    return (email or "").strip().lower() in _load_allowlist()
+    """On allowed_emails.txt (owner or full guest) or jobs_users.txt."""
+    if not users.ALLOWLIST_FILE.exists() and not JOBS_ALLOWLIST_FILE.exists():
+        _load_allowlist()                      # logs the "nobody can sign in" warning
+    return bool(users.role(email))
 
 
 class AuthMiddleware(BaseHTTPMiddleware):
@@ -136,6 +159,12 @@ class AuthMiddleware(BaseHTTPMiddleware):
         # sweeps, memory) resolves its data through users.current()
         u = users.for_email(user.get("email", ""), user.get("name", ""))
         users.remember(u)
+        if u.jobs_only:
+            path = request.url.path
+            if path == "/":
+                return RedirectResponse(url="/jobs")
+            if not jobs_may(path) or owner_only(path, request.method):
+                return JSONResponse({"error": "not available on this account"}, 403)
         if not u.is_owner and owner_only(request.url.path, request.method):
             if request.url.path == "/api/terminal" and request.method == "GET":
                 # the chat page polls this; a guest simply has no terminal
@@ -185,4 +214,5 @@ def register_auth_routes(app):
     async def me(request: Request):
         u = users.current()
         return {"user": request.session.get("user"),
-                "is_owner": u.is_owner, "name": u.first_name}
+                "is_owner": u.is_owner, "name": u.first_name,
+                "role": "owner" if u.is_owner else ("jobs" if u.jobs_only else "guest")}

@@ -39,6 +39,18 @@ logger = logging.getLogger("catbot.users")
 ROOT = Path(__file__).parent
 USERS_DIR = ROOT / "users"
 ALLOWLIST_FILE = ROOT / "allowed_emails.txt"
+# Jobs-only guests: same Google sign-in, their own data, but only the Jobs
+# page. Same format as allowed_emails.txt. An email in both counts as full.
+JOBS_ALLOWLIST_FILE = ROOT / "jobs_users.txt"
+
+
+def read_list(path: Path) -> set[str] | None:
+    """Emails in an allow-list file, or None if the file doesn't exist."""
+    try:
+        return {ln.strip().lower() for ln in path.read_text(encoding="utf-8").splitlines()
+                if ln.strip() and not ln.strip().startswith("#")}
+    except FileNotFoundError:
+        return None
 
 
 def _first_allowed() -> str:
@@ -61,6 +73,7 @@ class User:
     email: str
     name: str
     is_owner: bool
+    jobs_only: bool = False     # listed in jobs_users.txt: the Jobs page only
 
     @property
     def key(self) -> str:
@@ -92,7 +105,23 @@ def for_email(email: str, name: str = "") -> User:
     email = (email or "").strip().lower()
     if not OWNER_EMAIL or not email or email == OWNER_EMAIL:
         return OWNER
-    return User(email=email, name=name or "", is_owner=False)
+    return User(email=email, name=name or "", is_owner=False,
+                jobs_only=role(email) == "jobs")
+
+
+def role(email: str) -> str:
+    """'owner', 'guest' (full guest), 'jobs' (Jobs page only) or '' (not
+    allowed). Both files are re-read on every call, so editing them takes
+    effect immediately."""
+    email = (email or "").strip().lower()
+    if not email:
+        return ""
+    full = read_list(ALLOWLIST_FILE) or set()
+    if email in full:
+        return "owner" if email == OWNER_EMAIL else "guest"
+    if email in (read_list(JOBS_ALLOWLIST_FILE) or set()):
+        return "jobs"
+    return ""
 
 
 def _initial() -> User:
@@ -153,17 +182,12 @@ def remember(user: User) -> None:
 
 
 def guests() -> list[User]:
-    """Every guest that has ever signed in (and is still on the allow-list,
+    """Every guest that has ever signed in (and is still on an allow-list,
     when one exists)."""
     if not USERS_DIR.exists():
         return []
-    allowed = None
-    try:
-        allowed = {ln.strip().lower() for ln in
-                   ALLOWLIST_FILE.read_text(encoding="utf-8").splitlines()
-                   if ln.strip() and not ln.strip().startswith("#")}
-    except FileNotFoundError:
-        pass
+    full, jobs = read_list(ALLOWLIST_FILE), read_list(JOBS_ALLOWLIST_FILE)
+    allowed = None if full is None and jobs is None else (full or set()) | (jobs or set())
     out = []
     for meta in sorted(USERS_DIR.glob("*/user.json")):
         try:

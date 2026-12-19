@@ -159,7 +159,7 @@
 <body>
 <div id="stars"></div>
 <header>
-  <a class="back" href="/">← Chat</a>
+  <a class="back" id="backChat" href="/">← Chat</a>
   <h1>💼 Job <span>Scout</span></h1>
   <div id="meta">loading…</div>
   <button id="hunt">🐾 Hunt now</button>
@@ -267,6 +267,10 @@ const esc = t => String(t ?? '').replace(/[&<>"']/g,
   c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 let JOBS = [], CAREER = null, activeType = '', view = 'list', pollTimer = null;
 let BOT_OK = true;   // the server-side bot window (owner only)
+// jobs-only accounts (jobs_users.txt) have no chat page to go back to
+fetch('/api/me').then(r => r.ok ? r.json() : {}).then(me => {
+  if (me.role === 'jobs') $('backChat').style.display = 'none';
+}).catch(() => {});
 
 function toast(msg, ms = 3500) {
   const t = $('toast'); t.textContent = msg; t.style.display = 'block';

@@ -132,8 +132,15 @@ async function load() {
     ? `Last hunt: ${data.meta.last_run} · ${data.meta.last_new ?? 0} new`
     : 'No hunt yet — press Hunt now!') +
     ` · ${SWEEPS.length} live · ${entered} entered`;
-  document.getElementById('profileWarn').style.display =
-    data.profile_ready ? 'none' : 'block';
+  const warn = document.getElementById('profileWarn');
+  if (data.auto_entry === false) {
+    // a guest: auto-entry is the owner's, so just say how it works for them
+    warn.textContent = 'Catbot finds the giveaways; you enter the ones you like ' +
+      'yourself — open a card and follow its link.';
+    warn.style.display = 'block';
+  } else {
+    warn.style.display = data.profile_ready ? 'none' : 'block';
+  }
   huntBtn.classList.toggle('running', !!data.running);
   huntBtn.textContent = data.running ? '🐾 Hunting…' : '🐾 Hunt now';
   if (data.running && !pollTimer) pollTimer = setInterval(load, 5000);

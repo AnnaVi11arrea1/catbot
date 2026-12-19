@@ -196,6 +196,28 @@ async def _remote_auth_gate(request, call_next):
     return await call_next(request)
 
 
+# ---- keep Catbot out of search engines ----------------------------------
+# catbot.annavillarreal.com is a private app behind Google sign-in. robots.txt
+# is per-hostname (annavillarreal.com's file can't cover this subdomain), so
+# Catbot serves its own. Cloudflare's managed robots.txt prepends an
+# "Allow: /" group for * to it, which some crawlers let win over Disallow,
+# so every response also carries X-Robots-Tag: the reliable "don't index".
+ROBOTS_TXT = "User-agent: *\nDisallow: /\n"
+
+
+@app.get("/robots.txt", include_in_schema=False)
+async def robots_txt():
+    from fastapi.responses import PlainTextResponse
+    return PlainTextResponse(ROBOTS_TXT)
+
+
+@app.middleware("http")
+async def _no_index(request, call_next):
+    response = await call_next(request)
+    response.headers["X-Robots-Tag"] = "noindex, nofollow"
+    return response
+
+
 @app.get("/api/client-config")
 async def client_config():
     """Public bootstrap for the web pages: which auth mode is active, and the
@@ -1022,13 +1044,22 @@ def _skill_dirs():
 
 def _skill_files() -> dict[str, "Path"]:
     """Map skill id (the file's stem) -> path, across every skill dir. A stem
-    already seen is kept, so the repo's skills/ takes priority over the vault."""
+    already seen is kept, so the repo's skills/ takes priority over the vault.
+    Guests don't get skills built on owner-only tools (shell, network map)."""
     found: dict[str, Path] = {}
     for d in _skill_dirs():
         if not d.exists():
             continue
         for f in sorted(d.glob("*.md")):
-            found.setdefault(f.stem, f)
+            if f.stem in found:
+                continue
+            if not users.is_owner():
+                try:
+                    if re.search(r"catbot-(?:net|run)\b", f.read_text(encoding="utf-8")):
+                        continue
+                except Exception:
+                    continue
+            found[f.stem] = f
     return found
 
 
@@ -1740,6 +1771,17 @@ import jobs as jobs_mod
 jobs_status = users.per_user(lambda: {"running": False, "last_result": None})
 
 
+def _hunt_due(now: datetime, last: str) -> bool:
+    """Due if the last hunt is 20h+ old (server was off at 8 — Anna usually
+    runs catbot evenings) or it's past 8am and today's hunt hasn't run."""
+    try:
+        last_dt = datetime.strptime(last, "%Y-%m-%d %H:%M")
+    except ValueError:
+        return True
+    today8 = now.replace(hour=8, minute=0, second=0, microsecond=0)
+    return (now - last_dt).total_seconds() > 20 * 3600 or last_dt < today8 <= now
+
+
 def _jobs_chat_fn():
     """The enrichment brain: prefer free local Ollama, else any provider
     this user may use."""
@@ -1821,13 +1863,9 @@ async def _jobs_loop():
         now = datetime.now()
         last = jobs_mod.load_jobs()["meta"].get("last_run", "")
         today8 = now.replace(hour=8, minute=0, second=0, microsecond=0)
-        try:
-            stale = not last or (now - datetime.strptime(last, "%Y-%m-%d %H:%M")
-                                 ).total_seconds() > 20 * 3600
-        except ValueError:
-            stale = True
-        if stale:
-            logger.info("Job scout: catch-up hunt (last hunt 20h+ ago)")
+        if _hunt_due(now, last):
+            logger.info("Job scout: catch-up hunt for %s",
+                        "Anna" if users.is_owner() else "a guest")
             r = await _run_job_hunt(announce=True)
             if r.get("error"):
                 await asyncio.sleep(3600)  # failed — don't hammer, retry in 1h
@@ -2413,7 +2451,9 @@ async def get_sweeps():
     data = sweeps_mod.load_sweeps()
     return {"sweeps": data["sweeps"], "meta": data["meta"],
             "running": sweeps_status["running"],
-            "profile_ready": sweeps_mod.profile_ready()}
+            "profile_ready": sweeps_mod.profile_ready(),
+            # guests never get auto-entry (it uses the owner's name/address)
+            "auto_entry": users.is_owner()}
 
 
 @app.post("/api/sweeps/search")

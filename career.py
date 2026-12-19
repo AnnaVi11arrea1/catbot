@@ -147,12 +147,24 @@ def who(p: dict | None = None) -> str:
     return (c.get("first_name") or "").strip() or users.current().first_name
 
 
-def seeker(p: dict | None = None) -> str:
-    """How prompts describe the job seeker. The owner's wording is unchanged;
-    guests get a neutral description (their résumés say the rest)."""
+def seeker(p: dict | None = None) -> dict:
+    """Who the AI prompts are about. The owner's prompts read exactly as they
+    always have; a guest's come from their own profile (neutral pronouns,
+    their own city, their own daily limit)."""
+    p = p or load_profile()
+    c = p.get("contact", {})
+    limit = int(p.get("daily_limit", 5) or 5)
     if users.is_owner():
-        return "Anna, a junior tech worker"
-    return f"{who(p)}, a job seeker"
+        return {"name": full_name(p) or "Anna", "first": "Anna", "FIRST": "ANNA",
+                "her": "her", "HER": "HER", "she": "she", "she_s": "she's",
+                "place": "the Chicago area", "limit": limit,
+                "desc": "a junior tech worker"}
+    first = (c.get("first_name") or "").strip() or users.current().first_name
+    place = ", ".join(x for x in (c.get("city", "").strip(), c.get("state", "").strip()) if x)
+    return {"name": full_name(p) or first or "the candidate",
+            "first": first or "the candidate", "FIRST": (first or "the candidate").upper(),
+            "her": "their", "HER": "THEIR", "she": "they", "she_s": "they're",
+            "place": place, "limit": limit, "desc": "a job seeker"}
 
 
 # ------------------------------------------------------------ résumés ----
@@ -433,19 +445,20 @@ async def _fit(job: dict, chat) -> dict:
                 "concerns": "", "resume": newest["id"] if newest else ""}
     if chat is None or not resumes:
         return fallback
+    w = seeker()
     prompt = (
-        f"You are screening a job for {seeker()} looking for a "
-        "REMOTE role. Judge honestly whether she is qualified and whether it "
-        "is worth one of her 5 daily applications.\n\n"
-        f"WHAT CATBOT KNOWS ABOUT {who().upper()}:\n{knowledge_lake(5000)}\n\n"
-        f"HER RÉSUMÉS:\n{_resume_menu()}\n\n"
+        f"You are screening a job for {w['first']}, {w['desc']} looking for a "
+        f"REMOTE role. Judge honestly whether {w['first']} is qualified and whether it "
+        f"is worth one of {w['her']} {w['limit']} daily applications.\n\n"
+        f"WHAT CATBOT KNOWS ABOUT {w['FIRST']}:\n{knowledge_lake(5000)}\n\n"
+        f"{w['HER']} RÉSUMÉS:\n{_resume_menu()}\n\n"
         f"JOB: {job['title']} at {job.get('org') or 'unknown company'} "
         f"({job.get('location') or 'remote'}; {job.get('employment', '')}; "
         f"{job.get('salary', '')})\n"
         f"DESCRIPTION:\n{(job.get('description') or job.get('snippet', ''))[:3500]}\n\n"
         "Reply with ONLY this JSON (no prose, no fence):\n"
-        '{"fit": <0-100, where 70+ means she meets most real requirements>, '
-        f'"why": "<one or two sentences in plain words, addressed to {who()}>", '
+        '{"fit": <0-100, where 70+ means ' + w['first'] + ' meets most real requirements>, '
+        '"why": "<one or two sentences in plain words, addressed to ' + w['first'] + '>", '
         '"concerns": "<missing requirements or red flags, or empty>", '
         '"resume": "<id of the best résumé for this job>"}')
     try:
@@ -477,27 +490,30 @@ async def draft_cover_letter(job: dict, resume_id: str, chat) -> str:
     p = load_profile()
     r = next((x for x in load_resumes() if x["id"] == resume_id), None)
     samples = [x["text"] for x in load_resumes() if x["kind"] == "cover"][:1]
+    w = seeker(p)
+    where = (f"- Mention {w['she_s']} in {w['place']} and open to remote.\n"
+             if w["place"] else "- Mention being open to remote.\n")
     prompt = (
-        f"Write a cover letter for {full_name(p) or who(p)} applying to "
+        f"Write a cover letter for {w['name']} applying to "
         f"\"{job['title']}\" at {job.get('org') or 'this company'}.\n\n"
         "RULES — follow exactly:\n"
-        "- Use ONLY facts found in HER material below. Never invent employers, "
+        f"- Use ONLY facts found in {w['HER']} material below. Never invent employers, "
         "numbers, degrees, tools, or years. The JOB DESCRIPTION lists what "
         "THEY want — a tool or system named only there (e.g. a specific OS, "
         "ticketing product, cloud service) must NOT be described as "
-        "something she has used. If she lacks it, say she's eager to learn "
+        f"something {w['first']} has used. If it's missing, say {w['she_s']} eager to learn "
         "it, or just leave it out.\n"
         "- 200–300 words, 3–4 short paragraphs, warm and direct, first person, "
         "no clichés ('I am writing to express my interest', 'perfect fit').\n"
-        "- Connect 2–3 of her real experiences to the job's actual duties.\n"
-        "- Mention she's in the Chicago area and open to remote.\n"
+        f"- Connect 2–3 of {w['her']} real experiences to the job's actual duties.\n"
+        + where +
         f"- Start with 'Dear {job.get('org') or 'Hiring'} Team,' and end with "
-        f"'Thank you,\\n{full_name(p) or who(p)}'.\n"
+        f"'Thank you,\\n{w['name']}'.\n"
         "- Output ONLY the letter.\n\n"
         f"JOB DESCRIPTION:\n{(job.get('description') or job.get('snippet', ''))[:3500]}\n\n"
-        f"HER RÉSUMÉ FOR THIS JOB:\n{(r or {}).get('text', '')[:4000]}\n\n"
-        f"HER OWN NOTES:\n{p.get('knowledge', '')[:2000]}\n\n"
-        + (f"A PAST COVER LETTER OF HERS (match this voice, don't copy it):\n"
+        f"{w['HER']} RÉSUMÉ FOR THIS JOB:\n{(r or {}).get('text', '')[:4000]}\n\n"
+        f"{w['HER']} OWN NOTES:\n{p.get('knowledge', '')[:2000]}\n\n"
+        + (f"A PAST COVER LETTER OF {'HERS' if w['her'] == 'her' else 'THEIRS'} (match this voice, don't copy it):\n"
            f"{samples[0][:2500]}\n" if samples else ""))
     try:
         reply = await asyncio.wait_for(
@@ -750,18 +766,19 @@ async def draft_tailored_resume(app_id: str, chat) -> dict:
         return {"error": "no AI model available"}
     p = load_profile()
     job = app["job"]
+    w = seeker(p)
     prompt = (
-        f"Build a one-page résumé for {who(p)} tailored to \"{job['title']}\" at "
+        f"Build a one-page résumé for {w['first']} tailored to \"{job['title']}\" at "
         f"{job.get('org') or 'this company'}.\n"
         "Use ONLY facts in the material below — reorder them and reword "
         "bullets toward the job's language. NEVER add an employer, date, "
         "degree, number, tool, or skill that isn't in the material (a tool "
         "named only in the job description must not appear). Where résumés "
         "disagree, the NEWEST one wins.\n"
-        "- experience: include EVERY role on her newest résumé (usually 4-6), "
+        f"- experience: include EVERY role on {w['her']} newest résumé (usually 4-6), "
         "most relevant to this job first; relevant roles get 3-4 bullets, "
         "others 1-2.\n"
-        f"- summary: résumé style, no pronouns, never '{who(p)} is' or 'She'.\n"
+        f"- summary: résumé style, no pronouns, never '{w['first']} is' or '{w['she'].capitalize()}'.\n"
         "- skills: tools and technologies only. Certificates go in education; "
         "awards (DEV challenge wins etc.) go in the summary or projects.\n\n"
         f"JOB DESCRIPTION:\n{job.get('description', '')[:3000]}\n\n"
@@ -810,7 +827,7 @@ async def draft_tailored_resume(app_id: str, chat) -> dict:
             f'<li><b>{_esc(x.get("name"))}</b> — {_esc(x.get("blurb"))}</li>'
             for x in o["projects"][:5]) + "</ul>"
     html_doc = TAILOR_HTML.format(
-        name=_esc(full_name(p) or who(p)),
+        name=_esc(full_name(p) or ("Anna Villarreal" if users.is_owner() else "")),
         headline=_esc(o.get("headline", "")), contact=contact,
         summary=_esc(o.get("summary", "")), experience=exp, projects=projects,
         education="".join(f"<li>{_esc(x)}</li>" for x in o.get("education", [])[:6]),
