@@ -368,6 +368,8 @@ def apps_public(days: int = 45) -> list[dict]:
             continue
         b = dict(a)
         b["job"] = dict(a.get("job", {}))
+        if a.get("status") in SENT:
+            b["resume_label"] = resume_label(a)
         out.append(b)
     out.sort(key=lambda a: a.get("created", ""), reverse=True)
     return out
@@ -888,6 +890,22 @@ def resume_in_use(app: dict) -> Path | None:
     return resume_path(app.get("resume_id", ""))
 
 
+def resume_label(app: dict) -> str:
+    """Human name of the résumé this application used, for the log.
+    The name frozen at send time wins; older entries are worked out from
+    the library, then from the sent copy's file name."""
+    sent = app.get("sent") or {}
+    if sent.get("resume_label"):
+        return sent["resume_label"]
+    lib = next((r for r in load_resumes() if r["id"] == app.get("resume_id")), None)
+    base = lib["name"] if lib else ""
+    if app.get("use_tailored") and app.get("tailored"):
+        return f"Tailored from {base}" if base else "Tailored résumé"
+    if base:
+        return base
+    return Path(sent.get("resume", "")).stem
+
+
 def snapshot_sent(app_id: str) -> dict | None:
     """Freeze a copy of the résumé + cover letter going out with this
     application into career/sent/<id>/, so the work-search log can link to
@@ -908,6 +926,7 @@ def snapshot_sent(app_id: str) -> dict | None:
         name = src.name[len(app_id) + 1:] if src.name.startswith(app_id + "-") else src.name
         shutil.copy2(src, out / name)
         sent["resume"] = name
+        sent["resume_label"] = resume_label({**app, "sent": {}})
     if (app.get("cover_letter") or "").strip():
         sent["cover"] = cover_letter_pdf(app, out_dir=out).name
     update_app(app_id, sent=sent)
@@ -917,7 +936,7 @@ def snapshot_sent(app_id: str) -> dict | None:
 # -------------------------------------------------------- the log (IDES) --
 LOG_COLUMNS = ["Date", "Employer", "Employer website / address",
                "Position applied for", "Method of contact", "Contact person",
-               "Result", "Listing link"]
+               "Result", "Résumé used", "Listing link"]
 
 
 def work_search_log() -> list[dict]:
@@ -936,6 +955,7 @@ def work_search_log() -> list[dict]:
             "Method of contact": a.get("method") or "Online application",
             "Contact person": a.get("contact_person", ""),
             "Result": a.get("result") or "Application submitted — awaiting response",
+            "Résumé used": resume_label(a),
             "Listing link": j.get("url", ""),
         })
     rows.sort(key=lambda r: r["Date"], reverse=True)

@@ -2392,7 +2392,9 @@ async def career_app_action(app_id: str, action: str):
 @app.get("/api/career/log.csv")
 async def career_log_csv():
     from fastapi.responses import Response
-    return Response(career_mod.work_search_csv(), media_type="text/csv",
+    # BOM so Excel reads it as UTF-8 (é in "Résumé used", the — in Result)
+    return Response("\ufeff" + career_mod.work_search_csv(),
+                    media_type="text/csv; charset=utf-8",
                     headers={"Content-Disposition":
                              f'attachment; filename="work-search-log-{datetime.now():%Y-%m-%d}.csv"'})
 

@@ -792,10 +792,11 @@ function sentLinksHtml(a) {
 function renderLog() {
   const rows = CAREER.apps.filter(a => ['submitted', 'manual'].includes(a.status));
   $('logTable').innerHTML = rows.length ? `<table><tr><th>Date</th><th>Employer</th><th>Position</th>
-    <th>Method</th><th>Sent</th><th>Result</th></tr>${rows.map(a => `<tr>
+    <th>Method</th><th>Résumé used</th><th>Sent</th><th>Result</th></tr>${rows.map(a => `<tr>
       <td>${esc((a.submitted_at || '').slice(0, 10))}</td><td>${esc(a.job.org)}</td>
       <td><a href="${esc(a.job.url)}" target="_blank">${esc(a.job.title)}</a></td>
       <td>${esc(a.method || 'Online application')}</td>
+      <td>${esc(a.resume_label || '—')}</td>
       <td style="white-space:nowrap">${sentLinksHtml(a) || '—'}</td>
       <td>${esc(a.result || 'Submitted — awaiting response')}</td></tr>`).join('')}</table>`
     : '<div class="grid"><div class="empty">No applications logged yet.</div></div>';
