@@ -1930,7 +1930,10 @@ CAREER_MODEL = os.getenv("CAREER_MODEL", "qwen3:8b")
 _apply_proc: dict = {"proc": None, "app_id": ""}
 
 
-CLAUDE_CLI = shutil.which("claude") or str(Path.home() / ".local" / "bin" / "claude.exe")
+# systemd services don't have ~/.local/bin on PATH, so look there too
+# (claude.exe on Windows, plain claude on Linux / the Jetson)
+CLAUDE_CLI = os.getenv("CLAUDE_CLI") or shutil.which("claude") or str(
+    Path.home() / ".local" / "bin" / ("claude.exe" if os.name == "nt" else "claude"))
 CLAUDE_CLI_SYSTEM = ("You are a careful writing assistant for a job seeker. "
                      "Follow the user's format instructions exactly and output "
                      "only what they ask for.")
