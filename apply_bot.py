@@ -37,8 +37,8 @@ sys.path.insert(0, str(ROOT))
 import career  # noqa: E402
 
 APP_ID = sys.argv[1] if len(sys.argv) > 1 else ""
-RUN_FILE = career.RUN_DIR / f"{APP_ID}.json"
-PROFILE_DIR = career.DIR / "browser_profile"
+RUN_FILE = career.run_dir() / f"{APP_ID}.json"
+PROFILE_DIR = career.career_dir() / "browser_profile"
 _seq = int(time.time() * 1000)
 
 ATS = [("greenhouse", r"greenhouse\.io"), ("lever", r"lever\.co"),
@@ -340,7 +340,7 @@ def main() -> None:
         return
     p = career.load_profile()
     job = app["job"]
-    resume = (career.DRAFT_DIR / app["tailored"]["file"]) if app.get("tailored") \
+    resume = (career.draft_dir() / app["tailored"]["file"]) if app.get("tailored") \
         and app.get("use_tailored") else career.resume_path(app.get("resume_id", ""))
     if not resume or not resume.exists():
         report("needs_you", "No résumé file found for this application — pick one in the preview.")
@@ -467,7 +467,7 @@ def main() -> None:
                 except Exception as e:
                     print(f"cover letter pdf failed: {e}")
             missing = fill_form(page, p, app, resume, cover_pdf)
-            shot_form = career.SHOT_DIR / f"{APP_ID}-form.png"
+            shot_form = career.shot_dir() / f"{APP_ID}-form.png"
             page.screenshot(path=str(shot_form), full_page=True)
 
             if os.getenv("CATBOT_APPLY_DRYRUN") == "1":    # tests: never submit
@@ -519,7 +519,7 @@ def main() -> None:
                     break
                 if captcha_visible(page):
                     break
-            shot = career.SHOT_DIR / f"{APP_ID}.png"
+            shot = career.shot_dir() / f"{APP_ID}.png"
             page.screenshot(path=str(shot), full_page=True)
             if ok:
                 report("submitted", "Submitted — confirmation page captured.",

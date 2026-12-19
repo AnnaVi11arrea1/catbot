@@ -154,12 +154,14 @@
   .toast { position: fixed; bottom: 18px; left: 50%; transform: translateX(-50%); z-index: 20;
            background: var(--panel-solid); border: 1px solid var(--pink); border-radius: 14px;
            padding: 10px 16px; font-size: .9em; display: none; }
+  /* jobs-only guest accounts: hide what only works on Anna's own setup */
+  body.guest .owner-only { display: none !important; }
 </style>
 </head>
 <body>
 <div id="stars"></div>
 <header>
-  <a class="back" href="/">← Chat</a>
+  <a class="back owner-only" href="/">← Chat</a>
   <h1>💼 Job <span>Scout</span></h1>
   <div id="meta">loading…</div>
   <button id="hunt">🐾 Hunt now</button>
@@ -202,7 +204,7 @@
       <div id="drop">Drop PDF résumés here, or
         <label style="color:var(--cyan);cursor:pointer;text-decoration:underline">
           choose files<input id="fileIn" type="file" accept="application/pdf" multiple hidden></label></div>
-      <button id="importBtn">📂 Import 2026+ PDFs from Documents\Resume</button>
+      <button id="importBtn" class="owner-only">📂 Import 2026+ PDFs from Documents\Resume</button>
       <div id="resumeList"></div>
     </div>
     <div class="panel">
@@ -252,6 +254,13 @@
 <div class="toast" id="toast"></div>
 
 <script>
+// jobs-only guest account (see auth.py): same page, own data, no owner tools
+let GUEST = false;
+fetch('/api/me').then(r => r.ok ? r.json() : {}).then(me => {
+  GUEST = me.role === 'jobs';
+  document.body.classList.toggle('guest', GUEST);
+}).catch(() => {});
+
 const stars = document.getElementById('stars');
 for (let i = 0; i < 60; i++) {
   const s = document.createElement('div');
@@ -574,8 +583,8 @@ function openPreview(id) {
     </div>
     <footer>
       ${['needs_you', 'waiting_click', 'applying', 'approved', 'in_tab'].includes(a.status)
-        ? `<button id="mRetry" style="opacity:.6;font-size:.8em" title="Separate, signed-out browser window that Catbot controls">🤖 Bot window (not signed in)</button>` : ''}
-      ${editable ? `<button id="mApprove" style="opacity:.6;font-size:.8em" title="Separate, signed-out browser window that Catbot controls (it submits on Greenhouse/Lever/Ashby/Workable)">🤖 Bot window (not signed in)</button>` : ''}
+        ? `<button id="mRetry" class="owner-only" style="opacity:.6;font-size:.8em" title="Separate, signed-out browser window that Catbot controls">🤖 Bot window (not signed in)</button>` : ''}
+      ${editable ? `<button id="mApprove" class="owner-only" style="opacity:.6;font-size:.8em" title="Separate, signed-out browser window that Catbot controls (it submits on Greenhouse/Lever/Ashby/Workable)">🤖 Bot window (not signed in)</button>` : ''}
       <span style="flex:1"></span>
       <button id="mManual">🙋 I applied myself</button>
       ${DELETABLE.includes(a.status) ? `<button id="mDelete" title="Delete this pick (job's gone or not worth it)">🗑 Delete</button>` : ''}
@@ -674,6 +683,7 @@ function openPreview(id) {
       if (/^https?:\/\/jobs\.lever\.co\//.test(lever) && !lever.endsWith('/apply')) url = lever + '/apply';
       if (w) { w.opener = null; w.location.href = url; } else window.open(url, '_blank');
       let how = 'in a new tab';
+      if (GUEST) { toast('Opened in a new tab — fill it in and click submit, then mark it ✅ here.', 8000); closePreview(); return; }
       if (!ext) how += ' (NEURAL//LINKS not detected on this page — reload the extension, then this page)';
       else {
         const s = await splitOpened(url);

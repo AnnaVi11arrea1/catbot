@@ -47,6 +47,7 @@ import netmap
 import webfetch
 import agenttrace
 import auth
+import userdata
 
 # Console stays CALM (warnings only — a scrolling wall of INFO once made the
 # server window look like it was melting down); the full INFO story goes to
@@ -193,6 +194,28 @@ async def _remote_auth_gate(request, call_next):
             if offered != CATBOT_AUTH_TOKEN:
                 return JSONResponse({"error": "auth required"}, 401)
     return await call_next(request)
+
+
+# ---- keep Catbot out of search engines ----------------------------------
+# catbot.annavillarreal.com is a private app behind Google sign-in. robots.txt
+# is per-hostname (annavillarreal.com's file can't cover this subdomain), so
+# Catbot serves its own. Cloudflare's managed robots.txt prepends an
+# "Allow: /" group for * to it, which some crawlers let win over Disallow,
+# so every response also carries X-Robots-Tag: the reliable "don't index".
+ROBOTS_TXT = "User-agent: *\nDisallow: /\n"
+
+
+@app.get("/robots.txt", include_in_schema=False)
+async def robots_txt():
+    from fastapi.responses import PlainTextResponse
+    return PlainTextResponse(ROBOTS_TXT)
+
+
+@app.middleware("http")
+async def _no_index(request, call_next):
+    response = await call_next(request)
+    response.headers["X-Robots-Tag"] = "noindex, nofollow"
+    return response
 
 
 @app.get("/api/client-config")
@@ -1645,7 +1668,15 @@ async def studio_task(req: dict):
 # ---- job scout: daily 8am hunt + the Jobs tab ----------------------------
 import jobs as jobs_mod
 
-jobs_status = {"running": False, "last_result": None}
+_jobs_statuses: dict = {}
+
+
+def jobs_status() -> dict:
+    """This user's hunt state — per user, so a guest's hunt never blocks
+    Anna's (or another guest's) and results don't cross over."""
+    return _jobs_statuses.setdefault(userdata.current(),
+                                     {"running": False, "last_result": None,
+                                      "failed_at": 0.0})
 
 
 def _jobs_chat_fn():
@@ -1658,13 +1689,16 @@ def _jobs_chat_fn():
 
 async def _run_job_hunt(announce: bool) -> dict:
     global _notify_seq
-    if jobs_status["running"]:
+    st = jobs_status()
+    if st["running"]:
         return {"error": "already running"}
-    jobs_status["running"] = True
+    st["running"] = True
+    # live_notifications are spoken by Anna's desktop pet — never for a guest
+    announce = announce and not userdata.current()
     try:
         result = await jobs_mod.run_search(
             chat=_jobs_chat_fn(), targets=career_mod.load_profile()["targets"])
-        jobs_status["last_result"] = result
+        st["last_result"] = result
         if announce and result.get("new"):
             _notify_seq += 1
             live_notifications[_notify_seq] = {
@@ -1679,38 +1713,45 @@ async def _run_job_hunt(announce: bool) -> dict:
         return result
     except Exception as e:
         logger.exception("job hunt failed")
-        jobs_status["last_result"] = {"error": str(e)[:200]}
+        st["last_result"] = {"error": str(e)[:200]}
         return {"error": str(e)[:200]}
     finally:
-        jobs_status["running"] = False
+        st["running"] = False
+
+
+def _hunt_due(now: datetime, last: str) -> bool:
+    """Due if the last hunt is 20h+ old (server was off at 8 — Anna usually
+    runs catbot evenings) or it's past 8am and today's hunt hasn't run."""
+    try:
+        last_dt = datetime.strptime(last, "%Y-%m-%d %H:%M")
+    except ValueError:
+        return True
+    today8 = now.replace(hour=8, minute=0, second=0, microsecond=0)
+    return (now - last_dt).total_seconds() > 20 * 3600 or last_dt < today8 <= now
 
 
 async def _jobs_loop():
-    """Hunt every morning at 8. If the last hunt is 20h+ old (server was off
-    at 8 — Anna usually runs catbot evenings), catch up shortly after boot.
-    Quiet: the hunt only logs to catbot_server.log, never the console."""
+    """Hunt every morning at 8 for Anna and for each jobs-only guest, each
+    into their own jobs.json, catching up shortly after boot if a hunt was
+    missed. A failed hunt waits an hour before retrying. Quiet: the hunt
+    only logs to catbot_server.log, never the console."""
     await asyncio.sleep(90)   # let providers + the rest of startup settle
     while True:
-        now = datetime.now()
-        last = jobs_mod.load_jobs()["meta"].get("last_run", "")
-        today8 = now.replace(hour=8, minute=0, second=0, microsecond=0)
-        try:
-            stale = not last or (now - datetime.strptime(last, "%Y-%m-%d %H:%M")
-                                 ).total_seconds() > 20 * 3600
-        except ValueError:
-            stale = True
-        if stale:
-            logger.info("Job scout: catch-up hunt (last hunt 20h+ ago)")
-            r = await _run_job_hunt(announce=True)
-            if r.get("error"):
-                await asyncio.sleep(3600)  # failed — don't hammer, retry in 1h
-            continue                       # recompute the next sleep
-        target = today8 if now < today8 else today8 + timedelta(days=1)
-        wait = (target - now).total_seconds()
-        logger.info(f"Job scout: next hunt at {target:%Y-%m-%d %H:%M} "
-                    f"({wait / 3600:.1f}h)")
-        await asyncio.sleep(max(60, wait))
-        await _run_job_hunt(announce=True)
+        for email in ["", *sorted(auth.jobs_users())]:
+            with userdata.as_user(email):
+                try:
+                    st = jobs_status()
+                    if time.time() - st["failed_at"] < 3600:
+                        continue
+                    last = jobs_mod.load_jobs()["meta"].get("last_run", "")
+                    if not _hunt_due(datetime.now(), last):
+                        continue
+                    logger.info("Job scout: hunting for %s", "a guest" if email else "Anna")
+                    r = await _run_job_hunt(announce=True)
+                    st["failed_at"] = time.time() if r.get("error") else 0.0
+                except Exception:
+                    logger.exception("job scout tick failed")
+        await asyncio.sleep(300)
 
 
 @app.get("/api/jobs")
@@ -1720,13 +1761,13 @@ async def get_jobs():
     # descriptions are big — the list view doesn't need them
     return {"jobs": [{k: v for k, v in j.items() if k != "description"}
                      | {"pick": picked.get(j["id"], "")} for j in data["jobs"]],
-            "meta": data["meta"], "running": jobs_status["running"]}
+            "meta": data["meta"], "running": jobs_status()["running"]}
 
 
 @app.post("/api/jobs/search")
 async def jobs_search_now():
     """The Jobs tab's 'hunt now' button. Runs in the background."""
-    if jobs_status["running"]:
+    if jobs_status()["running"]:
         return JSONResponse({"error": "hunt already running"}, 409)
     asyncio.create_task(_run_job_hunt(announce=False))
     return {"status": "running"}
@@ -1782,7 +1823,7 @@ def _claude_cli_run(prompt: str) -> str:
          "--no-session-persistence", "--output-format", "text",
          "--system-prompt", CLAUDE_CLI_SYSTEM],
         input=prompt.encode("utf-8"), capture_output=True, timeout=280,
-        cwd=str(career_mod.DIR),
+        cwd=str(career_mod.SHARED_DIR),
         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     out = r.stdout.decode("utf-8", "replace").strip()
     if r.returncode != 0 or not out:
@@ -1849,7 +1890,7 @@ async def _career_propose(announce: bool = False, only_job: str = "") -> dict:
 
 def _launch_apply(app_id: str) -> None:
     py = ROOT / "venv" / "Scripts" / "python.exe"
-    log = open(career_mod.RUN_DIR / f"{app_id}.log", "w", encoding="utf-8")
+    log = open(career_mod.run_dir() / f"{app_id}.log", "w", encoding="utf-8")
     _apply_proc["proc"] = subprocess.Popen(
         [str(py if py.exists() else sys.executable), str(ROOT / "apply_bot.py"),
          app_id], cwd=str(ROOT), stdout=log, stderr=subprocess.STDOUT,
@@ -1903,7 +1944,8 @@ async def career_state():
     return {"profile": p, "resumes": career_mod.resumes_public(),
             "apps": apps, "approved_today": career_mod.approved_today(),
             "daily_limit": p.get("daily_limit", 5),
-            "drafting": career_mod.status, "applying": _apply_proc["app_id"],
+            "drafting": career_mod.drafting_status(),
+            "applying": "" if userdata.current() else _apply_proc["app_id"],
             "brain": career_brain,
             "log_count": len(career_mod.work_search_log())}
 
@@ -1945,7 +1987,7 @@ async def career_resume_edit(rid: str, req: dict):
                 r["kind"] = req["kind"]
             if req.get("name"):
                 r["name"] = str(req["name"])[:80]
-    career_mod._write(career_mod.RESUMES_FILE, items)
+    career_mod._write(career_mod.resumes_file(), items)
     return {"ok": True}
 
 
@@ -1957,7 +1999,7 @@ async def career_resume_delete(rid: str):
 @app.post("/api/career/propose")
 async def career_propose(req: dict):
     """Draft picks now (or one specific listing via the ➕ button)."""
-    if career_mod.status["running"]:
+    if career_mod.drafting_status()["running"]:
         return JSONResponse({"error": "already drafting"}, 409)
     if req.get("job_id"):
         return await _career_propose(only_job=req["job_id"])
@@ -2015,7 +2057,8 @@ async def career_app_delete(app_id: str):
     a = career_mod.get_app(app_id)
     if not a:
         return JSONResponse({"error": "not found"}, 404)
-    if a.get("status") in career_mod.UNDELETABLE or _apply_proc["app_id"] == app_id:
+    if a.get("status") in career_mod.UNDELETABLE or (
+            not userdata.current() and _apply_proc["app_id"] == app_id):
         return JSONResponse({"error": "sent or in progress — that one stays "
                                       "(your work-search log needs it)"}, 409)
     career_mod.delete_app(app_id)
@@ -2044,10 +2087,10 @@ async def career_sent_file(app_id: str, kind: str):
     if not a:
         return JSONResponse({"error": "not found"}, 404)
     sent = a.get("sent") or {}
-    f = career_mod.SENT_DIR / app_id / sent[kind] if sent.get(kind) else None
+    f = career_mod.sent_dir() / app_id / sent[kind] if sent.get(kind) else None
     if (not f or not f.is_file()) and a.get("status") in career_mod.SENT:
         sent = await asyncio.to_thread(career_mod.snapshot_sent, app_id) or {}
-        f = career_mod.SENT_DIR / app_id / sent[kind] if sent.get(kind) else None
+        f = career_mod.sent_dir() / app_id / sent[kind] if sent.get(kind) else None
     if not f or not f.is_file():
         return JSONResponse({"error": "nothing was sent for that"}, 404)
     return FileResponse(f, media_type="application/pdf"
@@ -2080,7 +2123,8 @@ def _approve(app_id: str, tab: bool):
     retry = a.get("status") in RETRYABLE
     if a.get("status") not in ("ready", "failed", "skipped") and not retry:
         return JSONResponse({"error": f"it's already {a.get('status')}"}, 409)
-    if retry and _apply_proc["app_id"] == app_id and _apply_proc["proc"] is not None:
+    if retry and not userdata.current() and _apply_proc["app_id"] == app_id \
+            and _apply_proc["proc"] is not None:
         # the old run is still holding its window open for this app — close it
         # so the new run starts clean (its last report is folded below)
         _apply_proc["proc"].terminate()
@@ -2159,13 +2203,14 @@ async def career_app_action(app_id: str, action: str):
                               f"Online application ({a.get('ats') or 'company site'})")
         _snapshot_later(app_id)
     elif action == "tailor":
-        if career_mod.status["running"]:
+        st = career_mod.drafting_status()
+        if st["running"]:
             return JSONResponse({"error": "I'm busy drafting — try in a minute"}, 409)
-        career_mod.status.update(running=True, step="writing a tailored résumé")
+        st.update(running=True, step="writing a tailored résumé")
         try:
             return await career_mod.draft_tailored_resume(app_id, _career_chat())
         finally:
-            career_mod.status.update(running=False, step="")
+            st.update(running=False, step="")
     elif action == "redraft":
         chat = _career_chat()
         letter, flags = await career_mod.draft_checked_letter(
@@ -2196,11 +2241,11 @@ async def career_log_csv():
 @app.get("/api/career/file/{kind}/{name}")
 async def career_file(kind: str, name: str):
     """Serve a résumé / draft / screenshot from career/ (no path escapes)."""
-    base = {"resume": career_mod.RESUME_DIR, "draft": career_mod.DRAFT_DIR,
-            "shot": career_mod.SHOT_DIR}.get(kind)
+    base = {"resume": career_mod.resume_dir, "draft": career_mod.draft_dir,
+            "shot": career_mod.shot_dir}.get(kind)
     if not base or "/" in name or "\\" in name or ".." in name:
         return JSONResponse({"error": "bad path"}, 400)
-    f = base / name
+    f = base() / name
     if not f.is_file():
         return JSONResponse({"error": "not found"}, 404)
     return FileResponse(f)

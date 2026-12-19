@@ -38,22 +38,42 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 import job_sources
+import userdata
 
 logger = logging.getLogger("catbot.career")
 
 ROOT = Path(__file__).parent
-DIR = ROOT / "career"
-RESUME_DIR = DIR / "resumes"
-DRAFT_DIR = DIR / "drafts"
-RUN_DIR = DIR / "runs"
-SHOT_DIR = DIR / "shots"
-SENT_DIR = DIR / "sent"          # frozen copy of what went out, per app
-PROFILE_FILE = DIR / "profile.json"
-RESUMES_FILE = DIR / "resumes.json"
-APPS_FILE = DIR / "apps.json"
+# Anna's career desk lives in career/; each jobs-only guest gets their own
+# users/<slug>/career/ (see userdata.py). SHARED_DIR holds things that are
+# not anyone's personal data (the apply-link cache, the Claude CLI cwd).
+SHARED_DIR = ROOT / "career"
+SHARED_DIR.mkdir(parents=True, exist_ok=True)
 
-for _d in (DIR, RESUME_DIR, DRAFT_DIR, RUN_DIR, SHOT_DIR, SENT_DIR):
-    _d.mkdir(parents=True, exist_ok=True)
+_made: set = set()
+
+
+def _sub(name: str = "") -> Path:
+    base = userdata.path(SHARED_DIR, "career")
+    d = base / name if name else base
+    if d not in _made:
+        d.mkdir(parents=True, exist_ok=True)
+        _made.add(d)
+    return d
+
+
+def career_dir() -> Path: return _sub()
+def resume_dir() -> Path: return _sub("resumes")
+def draft_dir() -> Path: return _sub("drafts")
+def run_dir() -> Path: return _sub("runs")
+def shot_dir() -> Path: return _sub("shots")
+def sent_dir() -> Path: return _sub("sent")    # frozen copy of what went out, per app
+def profile_file() -> Path: return _sub() / "profile.json"
+def resumes_file() -> Path: return _sub() / "resumes.json"
+def apps_file() -> Path: return _sub() / "apps.json"
+
+
+for _f in (career_dir, resume_dir, draft_dir, run_dir, shot_dir, sent_dir):
+    _f()                                # the owner's folders, as before
 
 _lock = threading.RLock()
 
@@ -102,7 +122,7 @@ def _now() -> str:
 
 # ------------------------------------------------------------ profile ----
 def load_profile() -> dict:
-    p = _read(PROFILE_FILE, {})
+    p = _read(profile_file(), {})
     out = json.loads(json.dumps(DEFAULT_PROFILE))
     for k, v in p.items():
         if isinstance(v, dict) and isinstance(out.get(k), dict):
@@ -130,13 +150,31 @@ def save_profile(update: dict) -> dict:
                 p[k] = max(1, min(10, int(v or 5)))
             else:
                 p[k] = str(v)[:20000]
-        _write(PROFILE_FILE, p)
+        _write(profile_file(), p)
         return p
 
 
 def full_name(p: dict | None = None) -> str:
     c = (p or load_profile())["contact"]
     return f"{c.get('first_name', '')} {c.get('last_name', '')}".strip()
+
+
+def seeker(p: dict | None = None) -> dict:
+    """Who the AI prompts are about. Anna's prompts read as before; a guest's
+    comes from their own profile (neutral pronouns, their own city)."""
+    p = p or load_profile()
+    c = p.get("contact", {})
+    limit = int(p.get("daily_limit", 5) or 5)
+    if not userdata.current():
+        return {"name": full_name(p) or "Anna", "first": "Anna", "FIRST": "ANNA",
+                "her": "her", "HER": "HER", "she": "she", "she_s": "she's",
+                "place": "the Chicago area", "limit": limit}
+    first = (c.get("first_name") or "").strip()
+    place = ", ".join(x for x in (c.get("city", "").strip(), c.get("state", "").strip()) if x)
+    return {"name": full_name(p) or first or "the candidate",
+            "first": first or "the candidate", "FIRST": (first or "the candidate").upper(),
+            "her": "their", "HER": "THEIR", "she": "they", "she_s": "they're",
+            "place": place, "limit": limit}
 
 
 # ------------------------------------------------------------ résumés ----
@@ -170,7 +208,7 @@ def _focus(text: str) -> list[str]:
 
 
 def load_resumes() -> list[dict]:
-    return _read(RESUMES_FILE, [])
+    return _read(resumes_file(), [])
 
 
 def resumes_public() -> list[dict]:
@@ -192,13 +230,13 @@ def add_resume(filename: str, data: bytes, kind: str = "",
             kind = "cover" if re.search(r"cover", filename, re.I) else "resume"
         safe = re.sub(r"[^A-Za-z0-9._-]+", "_", filename)[-80:]
         rid = digest
-        (RESUME_DIR / f"{rid}-{safe}").write_bytes(data)
+        (resume_dir() / f"{rid}-{safe}").write_bytes(data)
         item = {"id": rid, "sha": digest, "name": Path(filename).stem,
                 "file": f"{rid}-{safe}", "kind": kind,
                 "uploaded": _now(), "modified": modified or _today(),
                 "focus": _focus(text), "text": text}
         items.append(item)
-        _write(RESUMES_FILE, items)
+        _write(resumes_file(), items)
         return {k: v for k, v in item.items() if k != "text"}
 
 
@@ -208,8 +246,8 @@ def delete_resume(rid: str) -> bool:
         hit = next((r for r in items if r["id"] == rid), None)
         if not hit:
             return False
-        (RESUME_DIR / hit["file"]).unlink(missing_ok=True)
-        _write(RESUMES_FILE, [r for r in items if r["id"] != rid])
+        (resume_dir() / hit["file"]).unlink(missing_ok=True)
+        _write(resumes_file(), [r for r in items if r["id"] != rid])
         return True
 
 
@@ -230,7 +268,7 @@ def import_folder(folder: str, since: str = "2026-01-01") -> dict:
 
 def resume_path(rid: str) -> Path | None:
     r = next((r for r in load_resumes() if r["id"] == rid), None)
-    return RESUME_DIR / r["file"] if r else None
+    return resume_dir() / r["file"] if r else None
 
 
 def _newest_resume() -> dict | None:
@@ -258,14 +296,14 @@ def knowledge_lake(max_chars: int = 9000) -> str:
 # --------------------------------------------------------- applications --
 def load_apps() -> list[dict]:
     with _lock:
-        apps = _read(APPS_FILE, [])
+        apps = _read(apps_file(), [])
         if _merge_runs(apps):
-            _write(APPS_FILE, apps)
+            _write(apps_file(), apps)
         return apps
 
 
 def _save_apps(apps: list[dict]) -> None:
-    _write(APPS_FILE, apps)
+    _write(apps_file(), apps)
 
 
 def _merge_runs(apps: list[dict]) -> bool:
@@ -273,7 +311,7 @@ def _merge_runs(apps: list[dict]) -> bool:
     apps.json itself — one writer, no races). Fold reports in."""
     changed = False
     for a in apps:
-        f = RUN_DIR / f"{a['id']}.json"
+        f = run_dir() / f"{a['id']}.json"
         if not f.exists():
             continue
         r = _read(f, None)
@@ -319,9 +357,9 @@ def delete_app(app_id: str) -> dict | None:
         if a is None:
             return None
         _save_apps([x for x in apps if x["id"] != app_id])
-    for f in [RUN_DIR / f"{app_id}.json", *DRAFT_DIR.glob(f"{app_id}*")]:
+    for f in [run_dir() / f"{app_id}.json", *draft_dir().glob(f"{app_id}*")]:
         f.unlink(missing_ok=True)
-    shutil.rmtree(SENT_DIR / app_id, ignore_errors=True)
+    shutil.rmtree(sent_dir() / app_id, ignore_errors=True)
     return a
 
 
@@ -417,19 +455,20 @@ async def _fit(job: dict, chat) -> dict:
                 "concerns": "", "resume": newest["id"] if newest else ""}
     if chat is None or not resumes:
         return fallback
+    w = seeker()
     prompt = (
-        "You are screening a job for Anna, a junior tech worker looking for a "
-        "REMOTE role. Judge honestly whether she is qualified and whether it "
-        "is worth one of her 5 daily applications.\n\n"
-        f"WHAT CATBOT KNOWS ABOUT ANNA:\n{knowledge_lake(5000)}\n\n"
-        f"HER RÉSUMÉS:\n{_resume_menu()}\n\n"
+        f"You are screening a job for {w['first']}, a junior tech worker looking for a "
+        f"REMOTE role. Judge honestly whether {w['first']} is qualified and whether it "
+        f"is worth one of {w['her']} {w['limit']} daily applications.\n\n"
+        f"WHAT CATBOT KNOWS ABOUT {w['FIRST']}:\n{knowledge_lake(5000)}\n\n"
+        f"{w['HER']} RÉSUMÉS:\n{_resume_menu()}\n\n"
         f"JOB: {job['title']} at {job.get('org') or 'unknown company'} "
         f"({job.get('location') or 'remote'}; {job.get('employment', '')}; "
         f"{job.get('salary', '')})\n"
         f"DESCRIPTION:\n{(job.get('description') or job.get('snippet', ''))[:3500]}\n\n"
         "Reply with ONLY this JSON (no prose, no fence):\n"
-        '{"fit": <0-100, where 70+ means she meets most real requirements>, '
-        '"why": "<one or two sentences in plain words, addressed to Anna>", '
+        '{"fit": <0-100, where 70+ means ' + w['first'] + ' meets most real requirements>, '
+        '"why": "<one or two sentences in plain words, addressed to ' + w['first'] + '>", '
         '"concerns": "<missing requirements or red flags, or empty>", '
         '"resume": "<id of the best résumé for this job>"}')
     try:
@@ -461,27 +500,30 @@ async def draft_cover_letter(job: dict, resume_id: str, chat) -> str:
     p = load_profile()
     r = next((x for x in load_resumes() if x["id"] == resume_id), None)
     samples = [x["text"] for x in load_resumes() if x["kind"] == "cover"][:1]
+    w = seeker(p)
+    where = (f"- Mention {w['she_s']} in {w['place']} and open to remote.\n"
+             if w["place"] else "- Mention being open to remote.\n")
     prompt = (
-        f"Write a cover letter for {full_name(p) or 'Anna'} applying to "
+        f"Write a cover letter for {w['name']} applying to "
         f"\"{job['title']}\" at {job.get('org') or 'this company'}.\n\n"
         "RULES — follow exactly:\n"
-        "- Use ONLY facts found in HER material below. Never invent employers, "
+        f"- Use ONLY facts found in {w['HER']} material below. Never invent employers, "
         "numbers, degrees, tools, or years. The JOB DESCRIPTION lists what "
         "THEY want — a tool or system named only there (e.g. a specific OS, "
         "ticketing product, cloud service) must NOT be described as "
-        "something she has used. If she lacks it, say she's eager to learn "
+        f"something {w['first']} has used. If it's missing, say {w['she_s']} eager to learn "
         "it, or just leave it out.\n"
         "- 200–300 words, 3–4 short paragraphs, warm and direct, first person, "
         "no clichés ('I am writing to express my interest', 'perfect fit').\n"
-        "- Connect 2–3 of her real experiences to the job's actual duties.\n"
-        "- Mention she's in the Chicago area and open to remote.\n"
+        f"- Connect 2–3 of {w['her']} real experiences to the job's actual duties.\n"
+        + where +
         f"- Start with 'Dear {job.get('org') or 'Hiring'} Team,' and end with "
-        f"'Thank you,\\n{full_name(p) or 'Anna'}'.\n"
+        f"'Thank you,\\n{w['name']}'.\n"
         "- Output ONLY the letter.\n\n"
         f"JOB DESCRIPTION:\n{(job.get('description') or job.get('snippet', ''))[:3500]}\n\n"
-        f"HER RÉSUMÉ FOR THIS JOB:\n{(r or {}).get('text', '')[:4000]}\n\n"
-        f"HER OWN NOTES:\n{p.get('knowledge', '')[:2000]}\n\n"
-        + (f"A PAST COVER LETTER OF HERS (match this voice, don't copy it):\n"
+        f"{w['HER']} RÉSUMÉ FOR THIS JOB:\n{(r or {}).get('text', '')[:4000]}\n\n"
+        f"{w['HER']} OWN NOTES:\n{p.get('knowledge', '')[:2000]}\n\n"
+        + (f"A PAST COVER LETTER OF {'HERS' if w['her'] == 'her' else 'THEIRS'} (match this voice, don't copy it):\n"
            f"{samples[0][:2500]}\n" if samples else ""))
     try:
         reply = await asyncio.wait_for(
@@ -526,6 +568,7 @@ async def fact_check(text: str, chat, exclude: str = "") -> list[str]:
 async def draft_checked_letter(job: dict, resume_id: str, chat) -> tuple[str, list]:
     """Draft → fact-check → if anything is unsupported, one repair pass that
     removes those claims → re-check. Returns (letter, remaining flags)."""
+    status = drafting_status()
     title = f"{job.get('title', '')} {job.get('org', '')}"
     status["step"] = f"writing cover letter: {job.get('title', '')[:40]}"
     letter = await draft_cover_letter(job, resume_id, chat)
@@ -618,13 +661,21 @@ async def _ensure_description(job: dict) -> str:
     return desc or job.get("snippet", "")
 
 
-status = {"running": False, "step": "", "last": None}
+_statuses: dict = {}
+
+
+def drafting_status() -> dict:
+    """This user's drafting progress ({running, step, last}) — per user so a
+    guest's drafting never blocks or shows up as Anna's."""
+    return _statuses.setdefault(userdata.current(),
+                                {"running": False, "step": "", "last": None})
 
 
 async def propose_daily(jobs_list: list[dict], chat, only_job: str = "") -> dict:
     """Rank fresh listings and draft up to today's remaining slots.
     `only_job` drafts that one listing regardless of rank (the ➕ button)."""
     import jobs as jobs_mod
+    status = drafting_status()
     if status["running"]:
         return {"error": "already drafting"}
     status.update(running=True, step="ranking listings")
@@ -734,18 +785,19 @@ async def draft_tailored_resume(app_id: str, chat) -> dict:
         return {"error": "no AI model available"}
     p = load_profile()
     job = app["job"]
+    w = seeker(p)
     prompt = (
-        f"Build a one-page résumé for Anna tailored to \"{job['title']}\" at "
+        f"Build a one-page résumé for {w['first']} tailored to \"{job['title']}\" at "
         f"{job.get('org') or 'this company'}.\n"
         "Use ONLY facts in the material below — reorder them and reword "
         "bullets toward the job's language. NEVER add an employer, date, "
         "degree, number, tool, or skill that isn't in the material (a tool "
         "named only in the job description must not appear). Where résumés "
         "disagree, the NEWEST one wins.\n"
-        "- experience: include EVERY role on her newest résumé (usually 4-6), "
+        f"- experience: include EVERY role on {w['her']} newest résumé (usually 4-6), "
         "most relevant to this job first; relevant roles get 3-4 bullets, "
         "others 1-2.\n"
-        "- summary: résumé style, no pronouns, never 'Anna is' or 'She'.\n"
+        f"- summary: résumé style, no pronouns, never '{w['first']} is' or '{w['she'].capitalize()}'.\n"
         "- skills: tools and technologies only. Certificates go in education; "
         "awards (DEV challenge wins etc.) go in the summary or projects.\n\n"
         f"JOB DESCRIPTION:\n{job.get('description', '')[:3000]}\n\n"
@@ -794,14 +846,14 @@ async def draft_tailored_resume(app_id: str, chat) -> dict:
             f'<li><b>{_esc(x.get("name"))}</b> — {_esc(x.get("blurb"))}</li>'
             for x in o["projects"][:5]) + "</ul>"
     html_doc = TAILOR_HTML.format(
-        name=_esc(full_name(p) or "Anna Villarreal"),
+        name=_esc(full_name(p) or ("Anna Villarreal" if not userdata.current() else "")),
         headline=_esc(o.get("headline", "")), contact=contact,
         summary=_esc(o.get("summary", "")), experience=exp, projects=projects,
         education="".join(f"<li>{_esc(x)}</li>" for x in o.get("education", [])[:6]),
         skills="".join(f"<span>{_esc(x)}</span>" for x in o.get("skills", [])[:20]))
     base = re.sub(r"[^A-Za-z0-9]+", "_", f"{full_name(p) or 'resume'}_{job.get('org') or 'tailored'}")[:60]
-    pdf = DRAFT_DIR / f"{app_id}-{base}.pdf"
-    (DRAFT_DIR / f"{app_id}.html").write_text(html_doc, encoding="utf-8")
+    pdf = draft_dir() / f"{app_id}-{base}.pdf"
+    (draft_dir() / f"{app_id}.html").write_text(html_doc, encoding="utf-8")
     try:
         await asyncio.to_thread(html_to_pdf, html_doc, pdf, True)
     except Exception as e:
@@ -843,7 +895,7 @@ def cover_letter_pdf(app: dict, out_dir: Path | None = None) -> Path:
            f"{_esc(p['contact'].get('email'))} · {_esc(p['contact'].get('phone'))}"
            f"</div>{body}</body></html>")
     base = re.sub(r"[^A-Za-z0-9]+", "_", f"{full_name(p) or 'cover'}_cover_letter")
-    out = (out_dir / f"{base}.pdf") if out_dir else DRAFT_DIR / f"{app['id']}-{base}.pdf"
+    out = (out_dir / f"{base}.pdf") if out_dir else draft_dir() / f"{app['id']}-{base}.pdf"
     html_to_pdf(doc, out)
     return out
 
@@ -851,7 +903,7 @@ def cover_letter_pdf(app: dict, out_dir: Path | None = None) -> Path:
 def resume_in_use(app: dict) -> Path | None:
     """The résumé file this application sends: the tailored draft if chosen."""
     if app.get("use_tailored") and app.get("tailored"):
-        return DRAFT_DIR / app["tailored"]["file"]
+        return draft_dir() / app["tailored"]["file"]
     return resume_path(app.get("resume_id", ""))
 
 
@@ -864,7 +916,7 @@ def snapshot_sent(app_id: str) -> dict | None:
     app = get_app(app_id)
     if not app:
         return None
-    out = SENT_DIR / app_id
+    out = sent_dir() / app_id
     if out.exists():
         shutil.rmtree(out)
     out.mkdir(parents=True)
@@ -930,8 +982,8 @@ def decode_upload(data_b64: str) -> bytes:
 # signed in via Claude Code's /mcp) returns the EMPLOYER's own application
 # URL. Side effect: Himalayas marks the job "applied" in Anna's tracker — so
 # this is only called after she approves.
-HIMALAYAS_MCP = DIR / "himalayas-mcp.json"
-APPLY_LINKS = DIR / "apply_links.json"
+HIMALAYAS_MCP = SHARED_DIR / "himalayas-mcp.json"
+APPLY_LINKS = SHARED_DIR / "apply_links.json"
 _HIM_RX = re.compile(r"himalayas\.app/companies/([\w-]+)/jobs/([\w-]+)")
 
 
@@ -977,7 +1029,7 @@ def himalayas_apply_link(job_url: str) -> str:
              "--tools", "", "--no-session-persistence",
              "--output-format", "text"],
             input=prompt.encode("utf-8"), capture_output=True, timeout=180,
-            cwd=str(DIR), creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            cwd=str(SHARED_DIR), creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         out = r.stdout.decode("utf-8", "replace")
         url = json.loads(re.search(r"\{.*\}", out, re.S)[0]).get("url", "")
     except Exception as e:

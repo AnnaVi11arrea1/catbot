@@ -26,6 +26,9 @@ catbot_net_known.json
 
 # Hosted instance's Google-login allow-list (personal emails)
 allowed_emails.txt
+jobs_users.txt
+# Jobs-only guests' own job search + career desk data
+users/
 
 # Pages Catbot generates at runtime
 web/published/

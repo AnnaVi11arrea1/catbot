@@ -2,7 +2,8 @@
 Catbot Auth — Google sign-in + an email allow-list, for the hosted instance.
 
 Anna signs in with her personal Google account; anyone else is refused unless
-their email is in ALLOWLIST_FILE. This is the whole access model for
+their email is in ALLOWLIST_FILE (full access) or JOBS_ALLOWLIST_FILE (the
+Jobs page only, with their own separate job-search data). This is the whole access model for
 catbot.annavillarreal.com — there is no separate password or account system.
 
 The allow-list is a plain text file (one email per line, case-insensitive),
@@ -10,6 +11,7 @@ re-read on every check so Anna can add someone by editing the file — no
 restart needed.
 """
 import os
+import re
 import time
 import logging
 from pathlib import Path
@@ -19,10 +21,17 @@ from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.responses import RedirectResponse, JSONResponse
 from starlette.requests import Request
 
+import userdata
+
 logger = logging.getLogger("catbot.auth")
 
 ROOT = Path(__file__).parent
 ALLOWLIST_FILE = ROOT / "allowed_emails.txt"
+# Jobs-only guests: each signs in with Google like Anna, but sees only the
+# Jobs page, with their own separate data (users/<email>/, see userdata.py).
+# Same format as ALLOWLIST_FILE; re-read on every check. An email in both
+# files is treated as a full (owner) account.
+JOBS_ALLOWLIST_FILE = ROOT / "jobs_users.txt"
 
 GOOGLE_CLIENT_ID = os.getenv("GOOGLE_CLIENT_ID", "")
 GOOGLE_CLIENT_SECRET = os.getenv("GOOGLE_CLIENT_SECRET", "")
@@ -41,23 +50,60 @@ oauth.register(
 )
 
 # paths reachable without a session — the login/callback dance itself, plus
-# the favicon (browsers request it before any redirect logic runs)
-PUBLIC_PATHS = {"/auth/login", "/auth/callback", "/auth/denied", "/favicon.ico"}
+# the favicon (browsers request it before any redirect logic runs), and
+# robots.txt (crawlers must be able to read the "stay out" rule)
+PUBLIC_PATHS = {"/auth/login", "/auth/callback", "/auth/denied", "/favicon.ico",
+                "/robots.txt"}
 
 
-def _load_allowlist() -> set[str]:
+def _load_allowlist(path: Path = ALLOWLIST_FILE, required: bool = True) -> set[str]:
     try:
-        lines = ALLOWLIST_FILE.read_text(encoding="utf-8").splitlines()
+        lines = path.read_text(encoding="utf-8").splitlines()
         return {ln.strip().lower() for ln in lines
                 if ln.strip() and not ln.strip().startswith("#")}
     except FileNotFoundError:
-        logger.warning(f"allow-list file missing at {ALLOWLIST_FILE} — "
-                       "nobody will be able to sign in")
+        if required:
+            logger.warning(f"allow-list file missing at {path} — "
+                           "nobody will be able to sign in")
         return set()
 
 
+def jobs_users() -> set[str]:
+    """Emails of the jobs-only guest accounts (minus any full accounts)."""
+    return _load_allowlist(JOBS_ALLOWLIST_FILE, required=False) - _load_allowlist()
+
+
+def role(email: str) -> str:
+    """"owner" (all of Catbot), "jobs" (Jobs page only, own data) or ""."""
+    email = (email or "").strip().lower()
+    if email in _load_allowlist():
+        return "owner"
+    if email in _load_allowlist(JOBS_ALLOWLIST_FILE, required=False):
+        return "jobs"
+    return ""
+
+
 def is_allowed(email: str) -> bool:
-    return (email or "").strip().lower() in _load_allowlist()
+    return bool(role(email))
+
+
+# What a jobs-only guest may reach. Everything else is refused, so a new
+# Catbot feature is closed to guests until it's deliberately added here.
+GUEST_PAGES = {"/jobs", "/auth.js", "/icon-192.png", "/icon-512.png",
+               "/manifest.json", "/api/client-config", "/api/me", "/auth/logout"}
+GUEST_API = re.compile(r"^/api/(jobs|career)(/.*)?$")
+# ...minus the parts that act on Anna's machine rather than the guest's data:
+# the apply bot drives a browser on this host with Anna's saved logins, the
+# folder import reads any path on the server, the extension feed and the
+# extension's cloud sync are Anna's own browser extension.
+GUEST_API_DENY = re.compile(r"^/api/(career/resumes/import|career/ext/.*"
+                            r"|career/apps/[^/]+/approve|jobs/sync)$")
+
+
+def guest_may(path: str) -> bool:
+    if path in GUEST_PAGES:
+        return True
+    return bool(GUEST_API.match(path)) and not GUEST_API_DENY.match(path)
 
 
 class AuthMiddleware(BaseHTTPMiddleware):
@@ -82,13 +128,28 @@ class AuthMiddleware(BaseHTTPMiddleware):
 
         # re-checked every request (not just at login) so removing an email
         # from the allow-list revokes access immediately, not just on next login
-        if not is_allowed(user.get("email", "")):
+        email = user.get("email", "")
+        who = role(email)
+        if not who:
             request.session.clear()
             if request.url.path.startswith("/api/"):
                 return JSONResponse({"error": "not authorized"}, 403)
             return RedirectResponse(url="/auth/denied")
 
-        return await call_next(request)
+        if who == "owner":
+            return await call_next(request)
+
+        # jobs-only guest: their own data folder, and only the Jobs page
+        path = request.url.path
+        if path == "/":
+            return RedirectResponse(url="/jobs")
+        if not guest_may(path):
+            return JSONResponse({"error": "not available on this account"}, 403)
+        token = userdata.set_user(email)
+        try:
+            return await call_next(request)
+        finally:
+            userdata.reset_user(token)
 
 
 def register_auth_routes(app):
@@ -125,4 +186,5 @@ def register_auth_routes(app):
 
     @app.get("/api/me")
     async def me(request: Request):
-        return {"user": request.session.get("user")}
+        user = request.session.get("user")
+        return {"user": user, "role": role(user["email"]) if user else ""}

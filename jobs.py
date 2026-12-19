@@ -26,7 +26,16 @@ from pathlib import Path
 logger = logging.getLogger("catbot.jobs")
 
 ROOT = Path(__file__).parent
-JOBS_FILE = ROOT / "jobs.json"
+OWNER_JOBS_FILE = ROOT / "jobs.json"
+
+import userdata
+
+
+def jobs_file() -> Path:
+    """This user's jobs.json (Anna's at the repo root; guests' under users/)."""
+    f = userdata.path(OWNER_JOBS_FILE, "jobs.json")
+    f.parent.mkdir(parents=True, exist_ok=True)
+    return f
 
 import job_sources
 
@@ -80,7 +89,7 @@ def _job_id(url: str) -> str:
 
 def _load() -> dict:
     try:
-        data = json.loads(JOBS_FILE.read_text(encoding="utf-8"))
+        data = json.loads(jobs_file().read_text(encoding="utf-8"))
         data.setdefault("meta", {})
         data.setdefault("jobs", [])
         data.setdefault("deleted_urls", [])
@@ -90,7 +99,7 @@ def _load() -> dict:
 
 
 def _save(data: dict) -> None:
-    JOBS_FILE.write_text(json.dumps(data, indent=1, ensure_ascii=False),
+    jobs_file().write_text(json.dumps(data, indent=1, ensure_ascii=False),
                          encoding="utf-8")
 
 
