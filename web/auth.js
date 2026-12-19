@@ -53,8 +53,41 @@
   };
 
   // auth mode + optional browser-side Sentry
+  // Google-login mode: a "Sign out" button in each page's header bar (so it
+  // never covers the chat box or Hunt now), showing who is signed in.
+  // /auth/logout clears the session and returns to the Google sign-in.
+  function addSignOut() {
+    realFetch('/api/me').then(r => r.ok ? r.json() : null).then(me => {
+      if (!me || !me.user || document.getElementById('catbot-signout')) return;
+      const a = document.createElement('a');
+      a.id = 'catbot-signout';
+      a.href = '/auth/logout';
+      a.textContent = '⏻ Sign out';
+      a.title = 'Signed in as ' + (me.user.email || me.user.name || '') + ' — click to sign out';
+      a.style.cssText = 'margin-left:auto;padding:5px 12px;border-radius:999px;' +
+        'font:12px system-ui,sans-serif;color:#e6dcff;white-space:nowrap;' +
+        'background:rgba(20,10,40,.85);border:1px solid #8a5cff;' +
+        'text-decoration:none;cursor:pointer;position:relative;z-index:5';
+      const place = () => {
+        const header = document.querySelector('body > header');
+        if (header) {
+          // jobs/sweeps already push "Hunt now" right; sit just after it
+          if ([...header.children].some(c => getComputedStyle(c).marginLeft === 'auto' ||
+                                             c.id === 'hunt')) a.style.marginLeft = '8px';
+          header.appendChild(a);
+        } else {
+          a.style.cssText += ';position:fixed;top:10px;right:10px;margin:0';
+          document.body.appendChild(a);
+        }
+      };
+      if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', place);
+      else place();
+    }).catch(() => {});
+  }
+
   realFetch('/api/client-config').then(r => r.json()).then(cfg => {
     googleMode = !!cfg.google_auth;
+    if (googleMode) addSignOut();
     if (!cfg.sentry_browser_dsn) return;
     const s = document.createElement('script');
     s.src = 'https://browser.sentry-cdn.com/9.42.0/bundle.tracing.min.js';
