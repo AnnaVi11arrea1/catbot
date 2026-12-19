@@ -110,8 +110,9 @@ class AnthropicProvider(Provider):
         convo = [m for m in messages if m["role"] != "system"]
         payload = {
             "model": model or self.default_model,
-            # more room when tools are on: search results + a taught answer
-            "max_tokens": 8192 if tools else 4096,
+            # A ceiling, not a target: current Claude models think first and
+            # that counts toward it, so 4096 could cut a long draft short.
+            "max_tokens": 16000,
             "messages": convo,
         }
         if system:
