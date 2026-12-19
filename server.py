@@ -1958,13 +1958,17 @@ def _claude_cli_run(prompt: str) -> str:
 
 def _career_chat():
     """Drafting brain. Default: Claude via Anna's subscription (Claude Code
-    CLI), falling back to local Ollama qwen3:8b if the CLI fails (signed
-    out, usage limit hit…). CAREER_PROVIDER=ollama skips Claude entirely."""
+    CLI), then the Anthropic API if ANTHROPIC_API_KEY is set (guests: only
+    when 'anthropic' is in CATBOT_GUEST_PROVIDERS), then local Ollama.
+    CAREER_PROVIDER=ollama skips Claude entirely."""
     want = os.getenv("CAREER_PROVIDER", "claude-cli")
+    if want in ("ollama", "local"):
+        return _career_local_chat()        # Claude switched off on purpose
+    use_cli = want == "claude-cli" and Path(CLAUDE_CLI).exists()
     if not users.is_owner() and os.getenv("CATBOT_GUEST_CLAUDE", "0") != "1":
-        want = "local"     # the CLI runs on the owner's Claude subscription
-    if want == "claude-cli" and Path(CLAUDE_CLI).exists():
-        local = _career_local_chat()
+        use_cli = False    # the CLI runs on the owner's Claude subscription
+    if use_cli:
+        local = _career_api_chat() or _career_local_chat()
 
         async def chat(messages):
             prompt = "\n\n".join(m["content"] for m in messages
@@ -1980,7 +1984,32 @@ def _career_chat():
                     raise
                 return await local(messages)
         return chat
-    return _career_local_chat()
+    return _career_api_chat() or _career_local_chat()
+
+
+def _career_api_chat():
+    """Claude through the Anthropic API (ANTHROPIC_API_KEY): for a hosted
+    catbot with no Claude Code CLI, and for guests once 'anthropic' is in
+    CATBOT_GUEST_PROVIDERS. Falls back to the local model if a call fails."""
+    name = os.getenv("CAREER_CLOUD_PROVIDER", "anthropic")
+    p = providers.get(name)
+    if not (p and p.available() and provider_allowed(name)):
+        return None
+    model = os.getenv("CAREER_CLOUD_MODEL", "claude-opus-5-5")
+    local = _career_local_chat()
+
+    async def chat(messages):
+        try:
+            out = await p.chat(messages, model=model)
+            career_brain.update(last=f"{name} ({model})", error="")
+            return out
+        except Exception as e:
+            logger.warning(f"{name} drafting failed, using local model: {e}")
+            career_brain.update(last="local fallback", error=str(e)[:200])
+            if local is None:
+                raise
+            return await local(messages)
+    return chat
 
 
 def _career_local_chat():
