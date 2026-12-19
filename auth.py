@@ -1,9 +1,14 @@
 """
 Catbot Auth — Google sign-in + an email allow-list, for the hosted instance.
 
-Anna signs in with her personal Google account; anyone else is refused unless
-their email is in ALLOWLIST_FILE. This is the whole access model for
-catbot.annavillarreal.com — there is no separate password or account system.
+Anyone whose email is in ALLOWLIST_FILE can sign in with Google; everyone
+else is refused. This is the whole access model for catbot.annavillarreal.com,
+with no separate password or account system.
+
+Catbot is multi-user (users.py): the owner (CATBOT_OWNER_EMAIL, else the first
+allow-list line) keeps every feature and her existing data; every other
+signed-in person is a guest with their own career desk, jobs, sweeps and
+memory, and no access to the owner-only features in OWNER_ONLY below.
 
 The allow-list is a plain text file (one email per line, case-insensitive),
 re-read on every check so Anna can add someone by editing the file — no
@@ -18,6 +23,8 @@ from authlib.integrations.starlette_client import OAuth
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.responses import RedirectResponse, JSONResponse
 from starlette.requests import Request
+
+import users
 
 logger = logging.getLogger("catbot.auth")
 
@@ -43,6 +50,44 @@ oauth.register(
 # paths reachable without a session — the login/callback dance itself, plus
 # the favicon (browsers request it before any redirect logic runs)
 PUBLIC_PATHS = {"/auth/login", "/auth/callback", "/auth/denied", "/favicon.ico"}
+
+# Owner-only surfaces: things that act on the owner's own machine, home
+# network, desktop pet, paid API keys or personal accounts. Guests get 403.
+# (prefix, methods) — methods None means every method.
+OWNER_ONLY = [
+    ("/api/terminal", None), ("/terminal", None),
+    ("/api/net", None),
+    ("/api/studio", None), ("/api/creations", None), ("/creations", None),
+    ("/api/council", None),
+    ("/api/task", None),                       # also /api/tasks
+    ("/api/monitor", None), ("/monitor", None),
+    ("/api/look", {"POST"}), ("/api/voice", {"POST"}), ("/api/brain", {"POST"}),
+    ("/api/pet_state", {"POST"}),
+    ("/api/career/resumes/import", None),      # reads a folder on the server
+    ("/sentry-debug", None),
+]
+
+
+def owner_only(path: str, method: str) -> bool:
+    for prefix, methods in OWNER_ONLY:
+        if (path == prefix or path.startswith(prefix + "/")
+                or (prefix == "/api/task" and path.startswith("/api/tasks"))):
+            if methods is None or method in methods:
+                return True
+    return False
+
+
+def is_local(request: Request) -> bool:
+    """A same-machine caller (the pet, ears, terminal window). Traffic that
+    came through the Cloudflare tunnel ALSO reaches us from 127.0.0.1, so a
+    request carrying forwarding headers is never treated as local, whatever
+    the proxy-header handling made of its client address."""
+    client = request.client.host if request.client else ""
+    if client not in ("127.0.0.1", "::1"):
+        return False
+    h = request.headers
+    return not (h.get("cf-connecting-ip") or h.get("x-forwarded-for")
+                or h.get("cf-ray"))
 
 
 def _load_allowlist() -> set[str]:
@@ -70,9 +115,8 @@ class AuthMiddleware(BaseHTTPMiddleware):
         # terminal window feeds — none of which can hold a Google session.
         # Only same-machine processes can ever have a loopback source
         # address; tunnel/LAN/internet traffic still authenticates below.
-        client = request.client.host if request.client else ""
-        if client in ("127.0.0.1", "::1"):
-            return await call_next(request)
+        if is_local(request):
+            return await call_next(request)            # runs as the owner
 
         user = request.session.get("user")
         if not user:
@@ -88,6 +132,20 @@ class AuthMiddleware(BaseHTTPMiddleware):
                 return JSONResponse({"error": "not authorized"}, 403)
             return RedirectResponse(url="/auth/denied")
 
+        # who this request is for: everything downstream (career desk, jobs,
+        # sweeps, memory) resolves its data through users.current()
+        u = users.for_email(user.get("email", ""), user.get("name", ""))
+        users.remember(u)
+        if not u.is_owner and owner_only(request.url.path, request.method):
+            if request.url.path == "/api/terminal" and request.method == "GET":
+                # the chat page polls this; a guest simply has no terminal
+                return JSONResponse({"open": False, "disabled": True,
+                                     "pending": None, "history": []})
+            if request.url.path.startswith("/api/"):
+                return JSONResponse(
+                    {"error": "That's only available to Catbot's owner."}, 403)
+            return RedirectResponse(url="/")
+        users.set_current(u)
         return await call_next(request)
 
 
@@ -125,4 +183,6 @@ def register_auth_routes(app):
 
     @app.get("/api/me")
     async def me(request: Request):
-        return {"user": request.session.get("user")}
+        u = users.current()
+        return {"user": request.session.get("user"),
+                "is_owner": u.is_owner, "name": u.first_name}

@@ -28,11 +28,23 @@ MEMORY_CHAR_BUDGET = 6000  # newest memories win if the file outgrows this
 
 
 class ObsidianStore:
-    def __init__(self, vault_path: Optional[str] = None):
-        vault = vault_path or os.getenv("OBSIDIAN_VAULT", "")
-        self.vault = Path(vault) if vault else None
-        self.root = self.vault / "Catbot" if self.vault else None
-        self.enabled = bool(self.vault and self.vault.exists())
+    def __init__(self, vault_path: Optional[str] = None,
+                 root: Optional[Path] = None, speaker: str = "Anna"):
+        """The owner's store lives in the Obsidian vault (OBSIDIAN_VAULT/Catbot).
+        A guest's store passes `root` (users/<slug>/memory): same layout, no
+        vault, and never anywhere near the owner's notes. `speaker` labels the
+        human side of the transcripts."""
+        self.speaker = speaker
+        if root is not None:
+            root.mkdir(parents=True, exist_ok=True)
+            self.vault = root
+            self.root = root
+            self.enabled = True
+        else:
+            vault = vault_path or os.getenv("OBSIDIAN_VAULT", "")
+            self.vault = Path(vault) if vault else None
+            self.root = self.vault / "Catbot" if self.vault else None
+            self.enabled = bool(self.vault and self.vault.exists())
         if self.enabled:
             for sub in ("", "Council", "Conversations", "Published"):
                 (self.root / sub).mkdir(parents=True, exist_ok=True)
@@ -120,7 +132,7 @@ class ObsidianStore:
         path = self.root / "Conversations" / f"{day}.md"
         stamp = datetime.now().strftime("%H:%M")
         entry = (f"\n## {stamp} — {model_label}\n\n"
-                 f"**Anna:** {user_msg}\n\n**Catbot:** {reply}\n")
+                 f"**{self.speaker}:** {user_msg}\n\n**Catbot:** {reply}\n")
         with open(path, "a", encoding="utf-8") as f:
             if path.stat().st_size == 0 if path.exists() else True:
                 pass

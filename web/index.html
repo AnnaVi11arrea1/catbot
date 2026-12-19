@@ -314,6 +314,13 @@ async function boot() {
   fillModels();
   sel.onchange = fillModels;
 
+  // signed-in guest (multi-user hosted Catbot): hide the owner-only tools
+  if (status.user && !status.user.is_owner) {
+    for (const id of ['council-toggle', 'term-chip']) $(id).style.display = 'none';
+    $('chat').firstElementChild.textContent =
+      `✨ Hi ${status.user.name}! Catbot's online — your chats, memory, jobs and sweeps are yours alone.`;
+  }
+
   const chips = $('skill-chips');
   chips.innerHTML = '';
   for (const s of status.skills) {

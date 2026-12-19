@@ -22,7 +22,9 @@ Flow (Anna stays in charge of every submission):
   5. Work-search log: every submitted / self-applied application lands in a
      log Anna can export as CSV for her Illinois (IDES) work-search record.
 
-Everything personal lives in career/ (gitignored).
+Everything personal lives in career/ (gitignored). Each signed-in user has
+their own: the paths below resolve per user (see users.py), so the owner's
+stay in career/ and a guest's live in users/<slug>/career/.
 """
 import asyncio
 import base64
@@ -38,22 +40,22 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 import job_sources
+import users
 
 logger = logging.getLogger("catbot.career")
 
 ROOT = Path(__file__).parent
-DIR = ROOT / "career"
-RESUME_DIR = DIR / "resumes"
-DRAFT_DIR = DIR / "drafts"
-RUN_DIR = DIR / "runs"
-SHOT_DIR = DIR / "shots"
-SENT_DIR = DIR / "sent"          # frozen copy of what went out, per app
-PROFILE_FILE = DIR / "profile.json"
-RESUMES_FILE = DIR / "resumes.json"
-APPS_FILE = DIR / "apps.json"
-
-for _d in (DIR, RESUME_DIR, DRAFT_DIR, RUN_DIR, SHOT_DIR, SENT_DIR):
-    _d.mkdir(parents=True, exist_ok=True)
+# per-user paths (users.UserPath): resolved for whoever is signed in, and
+# directories are created on first use
+DIR = users.upath("career", is_dir=True)
+RESUME_DIR = users.upath("career/resumes", is_dir=True)
+DRAFT_DIR = users.upath("career/drafts", is_dir=True)
+RUN_DIR = users.upath("career/runs", is_dir=True)
+SHOT_DIR = users.upath("career/shots", is_dir=True)
+SENT_DIR = users.upath("career/sent", is_dir=True)   # frozen copy of what went out, per app
+PROFILE_FILE = users.upath("career/profile.json")
+RESUMES_FILE = users.upath("career/resumes.json")
+APPS_FILE = users.upath("career/apps.json")
 
 _lock = threading.RLock()
 
@@ -137,6 +139,20 @@ def save_profile(update: dict) -> dict:
 def full_name(p: dict | None = None) -> str:
     c = (p or load_profile())["contact"]
     return f"{c.get('first_name', '')} {c.get('last_name', '')}".strip()
+
+
+def who(p: dict | None = None) -> str:
+    """First name for prompts: the profile's, else the signed-in user's."""
+    c = (p or load_profile())["contact"]
+    return (c.get("first_name") or "").strip() or users.current().first_name
+
+
+def seeker(p: dict | None = None) -> str:
+    """How prompts describe the job seeker. The owner's wording is unchanged;
+    guests get a neutral description (their résumés say the rest)."""
+    if users.is_owner():
+        return "Anna, a junior tech worker"
+    return f"{who(p)}, a job seeker"
 
 
 # ------------------------------------------------------------ résumés ----
@@ -244,7 +260,7 @@ def knowledge_lake(max_chars: int = 9000) -> str:
     p = load_profile()
     parts = []
     if p.get("knowledge", "").strip():
-        parts.append("ANNA'S OWN NOTES (most current, always true):\n"
+        parts.append(f"{who(p).upper()}'S OWN NOTES (most current, always true):\n"
                      + p["knowledge"].strip())
     rs = sorted(load_resumes(), key=lambda r: r.get("modified", ""),
                 reverse=True)
@@ -418,10 +434,10 @@ async def _fit(job: dict, chat) -> dict:
     if chat is None or not resumes:
         return fallback
     prompt = (
-        "You are screening a job for Anna, a junior tech worker looking for a "
+        f"You are screening a job for {seeker()} looking for a "
         "REMOTE role. Judge honestly whether she is qualified and whether it "
         "is worth one of her 5 daily applications.\n\n"
-        f"WHAT CATBOT KNOWS ABOUT ANNA:\n{knowledge_lake(5000)}\n\n"
+        f"WHAT CATBOT KNOWS ABOUT {who().upper()}:\n{knowledge_lake(5000)}\n\n"
         f"HER RÉSUMÉS:\n{_resume_menu()}\n\n"
         f"JOB: {job['title']} at {job.get('org') or 'unknown company'} "
         f"({job.get('location') or 'remote'}; {job.get('employment', '')}; "
@@ -429,7 +445,7 @@ async def _fit(job: dict, chat) -> dict:
         f"DESCRIPTION:\n{(job.get('description') or job.get('snippet', ''))[:3500]}\n\n"
         "Reply with ONLY this JSON (no prose, no fence):\n"
         '{"fit": <0-100, where 70+ means she meets most real requirements>, '
-        '"why": "<one or two sentences in plain words, addressed to Anna>", '
+        f'"why": "<one or two sentences in plain words, addressed to {who()}>", '
         '"concerns": "<missing requirements or red flags, or empty>", '
         '"resume": "<id of the best résumé for this job>"}')
     try:
@@ -462,7 +478,7 @@ async def draft_cover_letter(job: dict, resume_id: str, chat) -> str:
     r = next((x for x in load_resumes() if x["id"] == resume_id), None)
     samples = [x["text"] for x in load_resumes() if x["kind"] == "cover"][:1]
     prompt = (
-        f"Write a cover letter for {full_name(p) or 'Anna'} applying to "
+        f"Write a cover letter for {full_name(p) or who(p)} applying to "
         f"\"{job['title']}\" at {job.get('org') or 'this company'}.\n\n"
         "RULES — follow exactly:\n"
         "- Use ONLY facts found in HER material below. Never invent employers, "
@@ -476,7 +492,7 @@ async def draft_cover_letter(job: dict, resume_id: str, chat) -> str:
         "- Connect 2–3 of her real experiences to the job's actual duties.\n"
         "- Mention she's in the Chicago area and open to remote.\n"
         f"- Start with 'Dear {job.get('org') or 'Hiring'} Team,' and end with "
-        f"'Thank you,\\n{full_name(p) or 'Anna'}'.\n"
+        f"'Thank you,\\n{full_name(p) or who(p)}'.\n"
         "- Output ONLY the letter.\n\n"
         f"JOB DESCRIPTION:\n{(job.get('description') or job.get('snippet', ''))[:3500]}\n\n"
         f"HER RÉSUMÉ FOR THIS JOB:\n{(r or {}).get('text', '')[:4000]}\n\n"
@@ -618,7 +634,7 @@ async def _ensure_description(job: dict) -> str:
     return desc or job.get("snippet", "")
 
 
-status = {"running": False, "step": "", "last": None}
+status = users.per_user(lambda: {"running": False, "step": "", "last": None})
 
 
 async def propose_daily(jobs_list: list[dict], chat, only_job: str = "") -> dict:
@@ -735,7 +751,7 @@ async def draft_tailored_resume(app_id: str, chat) -> dict:
     p = load_profile()
     job = app["job"]
     prompt = (
-        f"Build a one-page résumé for Anna tailored to \"{job['title']}\" at "
+        f"Build a one-page résumé for {who(p)} tailored to \"{job['title']}\" at "
         f"{job.get('org') or 'this company'}.\n"
         "Use ONLY facts in the material below — reorder them and reword "
         "bullets toward the job's language. NEVER add an employer, date, "
@@ -745,7 +761,7 @@ async def draft_tailored_resume(app_id: str, chat) -> dict:
         "- experience: include EVERY role on her newest résumé (usually 4-6), "
         "most relevant to this job first; relevant roles get 3-4 bullets, "
         "others 1-2.\n"
-        "- summary: résumé style, no pronouns, never 'Anna is' or 'She'.\n"
+        f"- summary: résumé style, no pronouns, never '{who(p)} is' or 'She'.\n"
         "- skills: tools and technologies only. Certificates go in education; "
         "awards (DEV challenge wins etc.) go in the summary or projects.\n\n"
         f"JOB DESCRIPTION:\n{job.get('description', '')[:3000]}\n\n"
@@ -794,7 +810,7 @@ async def draft_tailored_resume(app_id: str, chat) -> dict:
             f'<li><b>{_esc(x.get("name"))}</b> — {_esc(x.get("blurb"))}</li>'
             for x in o["projects"][:5]) + "</ul>"
     html_doc = TAILOR_HTML.format(
-        name=_esc(full_name(p) or "Anna Villarreal"),
+        name=_esc(full_name(p) or who(p)),
         headline=_esc(o.get("headline", "")), contact=contact,
         summary=_esc(o.get("summary", "")), experience=exp, projects=projects,
         education="".join(f"<li>{_esc(x)}</li>" for x in o.get("education", [])[:6]),
@@ -930,8 +946,8 @@ def decode_upload(data_b64: str) -> bytes:
 # signed in via Claude Code's /mcp) returns the EMPLOYER's own application
 # URL. Side effect: Himalayas marks the job "applied" in Anna's tracker — so
 # this is only called after she approves.
-HIMALAYAS_MCP = DIR / "himalayas-mcp.json"
-APPLY_LINKS = DIR / "apply_links.json"
+HIMALAYAS_MCP = users.upath("career/himalayas-mcp.json")
+APPLY_LINKS = users.upath("career/apply_links.json")
 _HIM_RX = re.compile(r"himalayas\.app/companies/([\w-]+)/jobs/([\w-]+)")
 
 
@@ -955,6 +971,10 @@ def himalayas_apply_link(job_url: str) -> str:
     if not m:
         return ""
     key = f"{m[1]}/{m[2]}"
+    if not users.is_owner():
+        # the lookup runs on the OWNER's Claude + Himalayas sign-in and marks
+        # the job applied in her tracker — never on someone else's behalf
+        return ""
     try:
         cache = json.loads(APPLY_LINKS.read_text(encoding="utf-8"))
     except Exception:

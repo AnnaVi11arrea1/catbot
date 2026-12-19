@@ -73,3 +73,7 @@ desktop.ini
 
 # Which brain the pet uses (runtime setting)
 catbot_brain_choice.json
+
+# Multi-user: each signed-in guest's own career desk, jobs, sweeps and
+# memory (users.py). All personal.
+users/

@@ -266,6 +266,7 @@ const $ = id => document.getElementById(id);
 const esc = t => String(t ?? '').replace(/[&<>"']/g,
   c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 let JOBS = [], CAREER = null, activeType = '', view = 'list', pollTimer = null;
+let BOT_OK = true;   // the server-side bot window (owner only)
 
 function toast(msg, ms = 3500) {
   const t = $('toast'); t.textContent = msg; t.style.display = 'block';
@@ -394,6 +395,9 @@ $('hunt').onclick = async () => {
 // ---------------- career ----------------
 async function loadCareer() {
   CAREER = await api('/api/career');
+  // guests: no bot window, no importing from a folder on Catbot's computer
+  BOT_OK = CAREER.bot_apply !== false;
+  $('importBtn').style.display = BOT_OK ? '' : 'none';
   const ready = CAREER.apps.filter(a => ['ready', 'needs_you', 'waiting_click', 'in_tab'].includes(a.status)).length;
   $('pickCount').hidden = !ready; $('pickCount').textContent = ready;
   if (view === 'picks') renderPicks();
@@ -573,9 +577,9 @@ function openPreview(id) {
       </div>
     </div>
     <footer>
-      ${['needs_you', 'waiting_click', 'applying', 'approved', 'in_tab'].includes(a.status)
+      ${BOT_OK && ['needs_you', 'waiting_click', 'applying', 'approved', 'in_tab'].includes(a.status)
         ? `<button id="mRetry" style="opacity:.6;font-size:.8em" title="Separate, signed-out browser window that Catbot controls">🤖 Bot window (not signed in)</button>` : ''}
-      ${editable ? `<button id="mApprove" style="opacity:.6;font-size:.8em" title="Separate, signed-out browser window that Catbot controls (it submits on Greenhouse/Lever/Ashby/Workable)">🤖 Bot window (not signed in)</button>` : ''}
+      ${BOT_OK && editable ? `<button id="mApprove" style="opacity:.6;font-size:.8em" title="Separate, signed-out browser window that Catbot controls (it submits on Greenhouse/Lever/Ashby/Workable)">🤖 Bot window (not signed in)</button>` : ''}
       <span style="flex:1"></span>
       <button id="mManual">🙋 I applied myself</button>
       ${DELETABLE.includes(a.status) ? `<button id="mDelete" title="Delete this pick (job's gone or not worth it)">🗑 Delete</button>` : ''}

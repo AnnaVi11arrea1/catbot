@@ -42,11 +42,13 @@ from urllib.parse import urljoin, urlparse
 import httpx
 
 import notify_out
+import users
 
 logger = logging.getLogger("catbot.sweeps")
 
 ROOT = Path(__file__).parent
-SWEEPS_FILE = ROOT / "sweeps.json"
+# per user (users.py): owner at the repo root, guests in users/<slug>/
+SWEEPS_FILE = users.upath("sweeps.json")
 
 # The ONLY places a card may come from — well-known aggregators that vet
 # their listings, plus major-brand sweepstakes hubs. A result whose final
@@ -177,7 +179,13 @@ def deny_sweep(sweep_id: str) -> bool:
 # ---------------- entry profile ----------------
 
 def _profile() -> dict:
-    g = lambda k: os.getenv(k, "").strip()  # noqa: E731
+    # the CATBOT_SWEEPS_* entry profile in .env is the OWNER's name, email and
+    # address. Guests get a blank one, so nothing is ever entered for them
+    # (or in her name on their behalf): their cards stay "manual".
+    if not users.is_owner():
+        g = lambda k: ""  # noqa: E731
+    else:
+        g = lambda k: os.getenv(k, "").strip()  # noqa: E731
     p = {
         "first_name": g("CATBOT_SWEEPS_FIRST_NAME"),
         "last_name":  g("CATBOT_SWEEPS_LAST_NAME"),
@@ -293,6 +301,8 @@ def attempt_entry(sweep: dict) -> tuple[str, str]:
     ("entered", "") on confirmed success, else ("manual", why-not) — never
     guesses, never touches captcha/login/JS-only forms."""
     prof = _profile()
+    if not users.is_owner():
+        return "manual", "auto-entry isn't set up for your account — open the page to enter"
     if not profile_ready(prof):
         return "manual", ("no entry profile — fill in CATBOT_SWEEPS_* in "
                           ".env to enable auto-entry")
@@ -364,6 +374,8 @@ def attempt_entry(sweep: dict) -> tuple[str, str]:
 
 def _announce_entry(sweep: dict) -> None:
     """Desktop toast + email the moment an entry succeeds."""
+    if not users.is_owner():
+        return            # the toast + email go to the owner's PC and inbox
     title = sweep.get("title", "a sweepstakes")
     notify_out.desktop_toast("Catbot entered a sweepstakes! 🎁", title)
     notify_out.send_email(

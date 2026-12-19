@@ -23,10 +23,14 @@ import time
 from datetime import datetime
 from pathlib import Path
 
+import users
+
 logger = logging.getLogger("catbot.jobs")
 
 ROOT = Path(__file__).parent
-JOBS_FILE = ROOT / "jobs.json"
+# per user (users.py): the owner's jobs.json stays at the repo root, a
+# guest's lives in users/<slug>/jobs.json
+JOBS_FILE = users.upath("jobs.json")
 
 import job_sources
 

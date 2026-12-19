@@ -47,6 +47,7 @@ import netmap
 import webfetch
 import agenttrace
 import auth
+import users
 
 # Console stays CALM (warnings only — a scrolling wall of INFO once made the
 # server window look like it was melting down); the full INFO story goes to
@@ -203,7 +204,18 @@ async def client_config():
             "google_auth": AUTH_ENABLED,
             "sentry_browser_dsn": os.getenv("SENTRY_BROWSER_DSN", "").strip()}
 providers = build_providers()
-store = ObsidianStore()
+
+
+def _make_store() -> ObsidianStore:
+    """The owner's memory is the Obsidian vault; each guest gets a private
+    store under users/<slug>/memory (see users.py)."""
+    u = users.current()
+    if u.is_owner:
+        return ObsidianStore()
+    return ObsidianStore(root=u.home / "memory", speaker=u.first_name)
+
+
+store = users.per_user(_make_store)
 
 LOOK_FILE = ROOT / "catbot_look.json"
 # acc / acc_color are 3D-era additions (neon accessories); the classic 2D
@@ -506,6 +518,10 @@ def handle_run_blocks(reply: str, voice: bool = False) -> str:
     """Execute catbot-run blocks in a model reply and splice results in.
     Gating + classification happen in run_command, so a closed terminal or an
     admin command just yields a note instead of silently running."""
+    if not users.is_owner():
+        # guests have no shell: drop the blocks without running anything
+        return RUN_RE.sub("\n(I can't run commands for you, nya.)\n", reply)
+
     def _do(match):
         cmd = match.group(1).strip()
         with agenttrace.tool("terminal", "Run a shell command on Anna's PC (permission-gated)",
@@ -662,8 +678,9 @@ async def _net_watch_loop():
 # genuinely learns from EVERY interaction, not just the ones where a model
 # remembered to REMEMBER.
 REFLECT_EVERY = max(3, int(os.getenv("CATBOT_REFLECT_EVERY", "10")))
-learning_status = {"exchanges_since_reflection": 0, "last_reflection": None,
-                   "lessons_total": 0, "reflect_every": REFLECT_EVERY}
+learning_status = users.per_user(lambda: {
+    "exchanges_since_reflection": 0, "last_reflection": None,
+    "lessons_total": 0, "reflect_every": REFLECT_EVERY})
 
 REFLECT_SYSTEM = """You are Catbot's private reflection process. You will see \
 Catbot's current shared memory and a recent conversation transcript with Anna.
@@ -686,12 +703,13 @@ async def _reflect():
         transcript = store.read_recent_conversation(4000)
         if not transcript.strip():
             return
-        provider = next((p for p in providers.values() if p.available()), None)
+        provider = next((p for n, p in providers.items()
+                         if p.available() and provider_allowed(n)), None)
         if provider is None:
             return
         memory = store.read_memory()
         reply = await provider.chat([
-            {"role": "system", "content": REFLECT_SYSTEM},
+            {"role": "system", "content": for_current_user(REFLECT_SYSTEM)},
             {"role": "user", "content":
                 f"=== CURRENT SHARED MEMORY ===\n{memory}\n\n"
                 f"=== RECENT CONVERSATION ===\n{transcript}"}])
@@ -859,6 +877,51 @@ VOICE CONVERSATION MODE — these rules override everything above:
   and apply it starting with your very next reply. Confirm ONCE, in that reply
   only — never mention the preference again in later replies."""
 
+# ---- guests --------------------------------------------------------------
+# PERSONA was written for Anna. For anyone else signed in (users.py) the same
+# cat speaks to THEM: owner-only tool sections are cut, "Anna" becomes their
+# name, and a short header says whose memory this is.
+GUEST_CUT = re.compile(r"\nTERMINAL — running commands.*?(?=\nWEB — )", re.S)
+
+# Which providers guests may use. Cloud providers run on the owner's API keys
+# (her money), so by default guests get the free local model only.
+GUEST_PROVIDERS = {x.strip() for x in
+                   os.getenv("CATBOT_GUEST_PROVIDERS", "ollama").split(",")
+                   if x.strip()}
+
+
+def provider_allowed(name: str) -> bool:
+    return users.is_owner() or name in GUEST_PROVIDERS
+
+
+def for_current_user(text: str) -> str:
+    """Owner: unchanged. Guest: owner-only sections removed and the prompt
+    re-addressed to them."""
+    u = users.current()
+    if u.is_owner:
+        return text
+    name = u.first_name
+    text = GUEST_CUT.sub("\n", text)
+    text = text.replace("floats around Anna's screens", f"keeps {name} company")
+    text = text.replace("through Anna's Obsidian vault", "in your memory")
+    text = re.sub(r"Addresses on Anna's home network are refused —\s*"
+                  r"use catbot-net for her network instead\.",
+                  "Private and home-network addresses are refused.", text)
+    text = re.sub(r"\bAnna\b", name, text)
+    return text
+
+
+def guest_header() -> str:
+    u = users.current()
+    return (f"=== WHO YOU'RE TALKING TO ===\nYou're chatting with {u.first_name}. "
+            f"Wherever these instructions describe the person you help, they "
+            f"mean {u.first_name}; refer to them by name or as they/them unless "
+            f"they tell you otherwise. The memory below is theirs alone. You "
+            f"have no terminal, no network scanner and no access to anyone "
+            f"else's files or memory; if asked, say those belong to Catbot's "
+            f"owner.\n\n")
+
+
 # ---- code partner mode -------------------------------------------------
 # "catbot code mode" switches the chat brain to the coding model (Claude
 # Sonnet 5 by default — currently the best coding quality per dollar) with
@@ -866,7 +929,7 @@ VOICE CONVERSATION MODE — these rules override everything above:
 # files (reads run free; changes still need Anna's approval).
 CODE_PROVIDER = os.getenv("CODE_PROVIDER", "anthropic")
 CODE_MODEL = os.getenv("CODE_MODEL", "claude-sonnet-5")
-code_mode = {"on": False}
+code_mode = users.per_user(lambda: {"on": False})
 
 # Server-side web search (runs on Anthropic's infrastructure, cited results)
 # — used automatically when CODE_PROVIDER is anthropic and has credits
@@ -1013,7 +1076,13 @@ def handle_publish_blocks(reply: str) -> tuple[str, list[dict]]:
             target = meta.get("target", "obsidian")
             if target == "web":
                 safe = re.sub(r"[^\w.\s-]", "", filename).strip() or "page.html"
-                (PUBLISH_WEB / safe).write_text(content, encoding="utf-8")
+                folder, prefix = PUBLISH_WEB, ""
+                if not users.is_owner():
+                    prefix = users.current().key + "/"
+                    folder = PUBLISH_WEB / users.current().key
+                    folder.mkdir(exist_ok=True)
+                (folder / safe).write_text(content, encoding="utf-8")
+                safe = prefix + safe
                 url = f"/published/{safe}"
                 published.append({"target": "web", "name": safe, "url": url})
                 return f"\n📄 **Published to web:** [{safe}]({url})\n"
@@ -1072,9 +1141,12 @@ def build_messages(req: ChatRequest) -> list[dict]:
         system += VOICE_STYLE
     if code_mode["on"]:
         system += CODE_STYLE
-    # tell the model the LIVE terminal state so it knows whether a catbot-run
-    # block will actually execute or just get refused
-    if terminal_is_open():
+    if not users.is_owner():
+        # a signed-in guest: re-addressed persona, no terminal section at all
+        system = guest_header() + for_current_user(system)
+    # owner: tell the model the LIVE terminal state so it knows whether a
+    # catbot-run block will actually execute or just get refused
+    elif terminal_is_open():
         system += ("\n\n=== TERMINAL STATE ===\nA Catbot terminal is currently "
                    "OPEN. If Anna asks for something that needs the shell, you "
                    "MAY run it with a ```catbot-run block.")
@@ -1148,6 +1220,8 @@ async def sentry_debug():
 async def status():
     info = {}
     for name, p in providers.items():
+        if not provider_allowed(name):
+            continue
         entry = {"available": p.available(), "default_model": p.default_model}
         if name == "ollama" and p.available():
             entry["models"] = await p.list_models()
@@ -1156,7 +1230,10 @@ async def status():
         "providers": info,
         "skills": list_skills(),
         "obsidian": {"enabled": store.enabled,
-                     "vault": str(store.vault) if store.vault else None},
+                     "vault": (str(store.vault) if store.vault else None)
+                     if users.is_owner() else "your private memory"},
+        "user": {"name": users.current().first_name,
+                 "is_owner": users.is_owner()},
     }
 
 
@@ -1186,9 +1263,24 @@ async def _chat(req: ChatRequest):
         return {"reply": text, "provider": req.provider,
                 "model": req.model or "", **extra}
 
+    owner = users.is_owner()
+    if not owner:
+        # guests: no terminal, no code mode (it runs on the owner's coding
+        # model and opens her shell), and only the allowed providers
+        if RE_TERM_OPEN.search(req.message):
+            return _term_reply("🔒 The Catbot terminal is only for Catbot's "
+                               "owner, nya — but I'm happy to help another way!",
+                               terminal="disabled")
+        if RE_CODE_ON.search(req.message) and not RE_CODE_OFF.search(req.message):
+            return _term_reply("💻 Code partner mode is only for Catbot's owner — "
+                               "but ask me your coding question right here and "
+                               "I'll help, nya!")
+        if not provider_allowed(req.provider):
+            req.provider, req.model = next(iter(sorted(GUEST_PROVIDERS)), "ollama"), None
+
     # approving / denying a PENDING admin command takes priority (only when one
     # is actually waiting, so a plain "yes" in normal chat isn't hijacked)
-    if terminal_state.get("pending"):
+    if owner and terminal_state.get("pending"):
         if RE_TERM_APPROVE.search(req.message):
             res = approve_pending("voice" if req.voice else "chat")
             if res.get("ok"):
@@ -1200,7 +1292,7 @@ async def _chat(req: ChatRequest):
             deny_pending("voice" if req.voice else "chat")
             return _term_reply("👍 Skipped — I won't make that change.",
                                terminal="denied")
-    if RE_TERM_OPEN.search(req.message):
+    if owner and RE_TERM_OPEN.search(req.message):
         if TERMINAL_DISABLED:
             return _term_reply(
                 "🔒 The Catbot terminal is disabled on this hosted instance — "
@@ -1212,17 +1304,17 @@ async def _chat(req: ChatRequest):
             "for you now, nya! Administrative changes will ask your OK first. "
             f"It closes after {TERMINAL_TIMEOUT_MIN} min idle, or say "
             "\"catbot close terminal\".", terminal="open")
-    if RE_TERM_CLOSE.search(req.message):
+    if owner and RE_TERM_CLOSE.search(req.message):
         close_terminal()
         return _term_reply("🔒 Catbot terminal closed — no more commands until "
                            "you open it again.", terminal="closed")
 
     # code partner mode toggles (check OFF first — its phrases contain ON's)
-    if RE_CODE_OFF.search(req.message):
+    if owner and RE_CODE_OFF.search(req.message):
         code_mode["on"] = False
         return _term_reply("🐾 Code partner mode off — back to my everyday "
                            "local brain. The terminal stays as it was.")
-    if RE_CODE_ON.search(req.message) and not code_mode["on"]:
+    if owner and RE_CODE_ON.search(req.message) and not code_mode["on"]:
         coder = providers.get(CODE_PROVIDER)
         if not (coder and coder.available()):
             return _term_reply(f"Mrow — code mode needs the {CODE_PROVIDER} "
@@ -1245,7 +1337,7 @@ async def _chat(req: ChatRequest):
 
     # the pet's Brain menu overrides which model answers spoken questions
     # (code mode below still wins over it)
-    brain = BRAINS.get(current_brain()) if req.voice else None
+    brain = BRAINS.get(current_brain()) if (req.voice and owner) else None
     if brain:
         req.provider, req.model = brain["provider"], brain["model"]
 
@@ -1324,7 +1416,7 @@ async def _chat(req: ChatRequest):
         # catbot-net blocks: run the Net Map scanner and let the model answer
         # from the real device list. A cold scan takes ~30s (netmap caches the
         # result, so follow-up questions come back instantly).
-        for _ in range(2):
+        for _ in range(2 if owner else 0):
             requests = [q.strip() for q in NET_RE.findall(reply)[:2] if q.strip()]
             if not requests:
                 break
@@ -1645,14 +1737,16 @@ async def studio_task(req: dict):
 # ---- job scout: daily 8am hunt + the Jobs tab ----------------------------
 import jobs as jobs_mod
 
-jobs_status = {"running": False, "last_result": None}
+jobs_status = users.per_user(lambda: {"running": False, "last_result": None})
 
 
 def _jobs_chat_fn():
-    """The enrichment brain: prefer free local Ollama, else any provider."""
+    """The enrichment brain: prefer free local Ollama, else any provider
+    this user may use."""
     p = providers.get("ollama")
-    if not (p and p.available()):
-        p = next((x for x in providers.values() if x.available()), None)
+    if not (p and p.available() and provider_allowed("ollama")):
+        p = next((x for n, x in providers.items()
+                  if x.available() and provider_allowed(n)), None)
     return p.chat if p else None
 
 
@@ -1672,7 +1766,7 @@ async def _run_job_hunt(announce: bool) -> dict:
                 "message": f"I went job hunting and found "
                            f"{result['new']} new leads! They're waiting in "
                            f"the Jobs tab.",
-                "announced": False,
+                "announced": False, "user": users.current().key,
             }
         # line up today's applications for Anna to review
         asyncio.create_task(_career_propose(announce=announce))
@@ -1685,12 +1779,45 @@ async def _run_job_hunt(announce: bool) -> dict:
         jobs_status["running"] = False
 
 
+def _guest_gate(setup_file) -> str:
+    """For the daily loops: 'go' for the owner and for a guest who has set
+    the feature up (their file exists), 'wait' for a guest who hasn't yet,
+    'gone' once a guest has been taken off the allow-list."""
+    u = users.current()
+    if u.is_owner:
+        return "go"
+    if all(g.key != u.key for g in users.guests()):
+        logger.info(f"{u.email} left the allow-list — stopping their daily loops")
+        return "gone"
+    return "go" if setup_file.exists() else "wait"
+
+
+async def _guest_loops():
+    """Give every guest their own daily job hunt + sweeps hunt. New guests
+    are picked up within 10 minutes of their first sign-in."""
+    started: set[str] = set()
+    while True:
+        for u in users.guests():
+            if u.key not in started:
+                started.add(u.key)
+                asyncio.create_task(users.run_as(u, _jobs_loop))
+                asyncio.create_task(users.run_as(u, _sweeps_loop))
+                logger.info(f"Daily job + sweeps hunts armed for {u.email}")
+        await asyncio.sleep(600)
+
+
 async def _jobs_loop():
     """Hunt every morning at 8. If the last hunt is 20h+ old (server was off
     at 8 — Anna usually runs catbot evenings), catch up shortly after boot.
     Quiet: the hunt only logs to catbot_server.log, never the console."""
     await asyncio.sleep(90)   # let providers + the rest of startup settle
     while True:
+        gate = _guest_gate(career_mod.PROFILE_FILE)
+        if gate == "gone":
+            return
+        if gate == "wait":
+            await asyncio.sleep(3600)
+            continue
         now = datetime.now()
         last = jobs_mod.load_jobs()["meta"].get("last_run", "")
         today8 = now.replace(hour=8, minute=0, second=0, microsecond=0)
@@ -1769,7 +1896,7 @@ CLAUDE_CLI = shutil.which("claude") or str(Path.home() / ".local" / "bin" / "cla
 CLAUDE_CLI_SYSTEM = ("You are a careful writing assistant for a job seeker. "
                      "Follow the user's format instructions exactly and output "
                      "only what they ask for.")
-career_brain = {"last": "", "error": ""}
+career_brain = users.per_user(lambda: {"last": "", "error": ""})
 
 
 def _claude_cli_run(prompt: str) -> str:
@@ -1796,6 +1923,8 @@ def _career_chat():
     CLI), falling back to local Ollama qwen3:8b if the CLI fails (signed
     out, usage limit hit…). CAREER_PROVIDER=ollama skips Claude entirely."""
     want = os.getenv("CAREER_PROVIDER", "claude-cli")
+    if not users.is_owner() and os.getenv("CATBOT_GUEST_CLAUDE", "0") != "1":
+        want = "local"     # the CLI runs on the owner's Claude subscription
     if want == "claude-cli" and Path(CLAUDE_CLI).exists():
         local = _career_local_chat()
 
@@ -1819,7 +1948,7 @@ def _career_chat():
 def _career_local_chat():
     want = os.getenv("CAREER_LOCAL_PROVIDER", "ollama")
     p = providers.get(want)
-    if p and p.available():
+    if p and p.available() and provider_allowed(want):
         model = CAREER_MODEL if want == "ollama" else os.getenv("CAREER_MODEL") or None
 
         async def chat(messages):
@@ -1832,7 +1961,8 @@ def _notify(kind: str, message: str) -> None:
     global _notify_seq
     _notify_seq += 1
     live_notifications[_notify_seq] = {"id": _notify_seq, "type": kind,
-                                       "message": message, "announced": False}
+                                       "message": message, "announced": False,
+                                       "user": users.current().key}
 
 
 async def _career_propose(announce: bool = False, only_job: str = "") -> dict:
@@ -1903,8 +2033,10 @@ async def career_state():
     return {"profile": p, "resumes": career_mod.resumes_public(),
             "apps": apps, "approved_today": career_mod.approved_today(),
             "daily_limit": p.get("daily_limit", 5),
-            "drafting": career_mod.status, "applying": _apply_proc["app_id"],
-            "brain": career_brain,
+            "drafting": career_mod.status.get_current(),
+            "applying": _apply_proc["app_id"] if users.is_owner() else "",
+            "brain": career_brain.get_current(),
+            "bot_apply": users.is_owner(),
             "log_count": len(career_mod.work_search_log())}
 
 
@@ -2015,7 +2147,7 @@ async def career_app_delete(app_id: str):
     a = career_mod.get_app(app_id)
     if not a:
         return JSONResponse({"error": "not found"}, 404)
-    if a.get("status") in career_mod.UNDELETABLE or _apply_proc["app_id"] == app_id:
+    if a.get("status") in career_mod.UNDELETABLE or (users.is_owner() and _apply_proc["app_id"] == app_id):
         return JSONResponse({"error": "sent or in progress — that one stays "
                                       "(your work-search log needs it)"}, 409)
     career_mod.delete_app(app_id)
@@ -2057,6 +2189,10 @@ async def career_sent_file(app_id: str, kind: str):
 @app.post("/api/career/apps/{app_id}/approve")
 async def career_approve(app_id: str):
     """Approve → the Playwright bot fills it in its own window."""
+    if not users.is_owner():
+        return JSONResponse({"error": "The bot window runs on Catbot's own "
+                                      "computer — use \"Open in my tab\" and "
+                                      "the NEURAL//LINKS extension instead."}, 403)
     r = _approve(app_id, tab=False)
     if isinstance(r, dict):
         _snapshot_later(app_id)
@@ -2080,7 +2216,8 @@ def _approve(app_id: str, tab: bool):
     retry = a.get("status") in RETRYABLE
     if a.get("status") not in ("ready", "failed", "skipped") and not retry:
         return JSONResponse({"error": f"it's already {a.get('status')}"}, 409)
-    if retry and _apply_proc["app_id"] == app_id and _apply_proc["proc"] is not None:
+    if retry and users.is_owner() and _apply_proc["app_id"] == app_id \
+            and _apply_proc["proc"] is not None:
         # the old run is still holding its window open for this app — close it
         # so the new run starts clean (its last report is folded below)
         _apply_proc["proc"].terminate()
@@ -2209,7 +2346,7 @@ async def career_file(kind: str, name: str):
 # ---- sweepstakes scout: daily 6am hunt + the Sweeps tab -------------------
 import sweeps as sweeps_mod
 
-sweeps_status = {"running": False, "last_result": None}
+sweeps_status = users.per_user(lambda: {"running": False, "last_result": None})
 
 
 async def _run_sweeps_hunt(announce: bool) -> dict:
@@ -2224,7 +2361,7 @@ async def _run_sweeps_hunt(announce: bool) -> dict:
             n_new, n_in = result.get("new", 0), len(result.get("entered", []))
             msg = (f"I went sweepstakes hunting and found {n_new} new "
                    f"giveaway{'s' if n_new != 1 else ''}!")
-            if n_in:
+            if n_in and users.is_owner():
                 msg += (f" I already entered {n_in} of them for you — "
                         f"details are in your email.")
             msg += " The rest are waiting in the Sweeps tab."
@@ -2232,6 +2369,7 @@ async def _run_sweeps_hunt(announce: bool) -> dict:
             live_notifications[_notify_seq] = {
                 "id": _notify_seq, "type": "sweeps",
                 "message": msg, "announced": False,
+                "user": users.current().key,
             }
         return result
     except Exception as e:
@@ -2248,6 +2386,12 @@ async def _sweeps_loop():
     on the very first activation."""
     await asyncio.sleep(60)   # let providers + the rest of startup settle
     while True:
+        gate = _guest_gate(sweeps_mod.SWEEPS_FILE)
+        if gate == "gone":
+            return
+        if gate == "wait":
+            await asyncio.sleep(3600)
+            continue
         now = datetime.now()
         last = sweeps_mod.load_sweeps()["meta"].get("last_run", "")
         today6 = now.replace(hour=6, minute=0, second=0, microsecond=0)
@@ -2474,7 +2618,7 @@ async def get_memory():
 
 @app.post("/api/memory")
 async def post_memory(req: MemoryRequest):
-    store.add_memory(req.fact, source="anna")
+    store.add_memory(req.fact, source=users.current().first_name.lower())
     return {"ok": True}
 
 
@@ -2518,15 +2662,21 @@ async def _live_watch_loop():
             await asyncio.sleep(YT_POLL_MIN * 60)
 
 
+def _mine(n: dict) -> bool:
+    # notifications made before multi-user (and the owner-only watchers:
+    # network, YouTube, studio) carry no "user" key and belong to the owner
+    return n.get("user", "owner") == users.current().key
+
+
 @app.get("/api/notifications")
 async def list_notifications():
     return {"notifications": [n for n in live_notifications.values()
-                              if not n["announced"]]}
+                              if not n["announced"] and _mine(n)]}
 
 
 @app.post("/api/notifications/{note_id}/ack")
 async def ack_notification(note_id: int):
-    if note_id in live_notifications:
+    if note_id in live_notifications and _mine(live_notifications[note_id]):
         live_notifications[note_id]["announced"] = True
     return {"ok": True}
 
@@ -2590,7 +2740,7 @@ async def monitor():
         "agents_running": sum(1 for t in agent_tasks.values()
                               if t["status"] == "running"),
         "agents": agents,
-        "learning": learning_status,
+        "learning": learning_status.get_current(),
         "terminal": {"open": terminal_is_open(),
                      "pending": terminal_state["pending"],
                      "recent": terminal_state["history"][-5:]},
@@ -2631,6 +2781,8 @@ async def _start_live_watch():
 
     asyncio.create_task(_sweeps_loop())
     logger.info("Sweeps scout armed: daily hunt at 6:00")
+
+    asyncio.create_task(_guest_loops())      # same hunts for signed-in guests
 
     if YT_CHANNELS:
         asyncio.create_task(_live_watch_loop())
