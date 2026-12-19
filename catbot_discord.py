@@ -54,6 +54,7 @@ for _s in (sys.stdout, sys.stderr):
 
 from providers import build_providers  # noqa: E402  (needs .env loaded first)
 import catbot_metrics as metrics        # noqa: E402  (reads SENTRY_DSN; no-op when unset)
+import agenttrace                       # noqa: E402  (Sentry agent spans; no-op when unset)
 
 # ----------------------------------------------------------------- config
 def _ids(name: str) -> set:
@@ -433,6 +434,18 @@ class ZooCatbot(discord.Client):
         return isinstance(r, discord.Message) and r.author.id == self.user.id
 
     async def respond(self, message, history):
+        """One reply = one trace in Sentry: invoke_agent > chat <model>.
+        content=False: members' messages are never recorded, whatever
+        SENTRY_AI_CONTENT says. The channel is the conversation."""
+        kind = channel_kind(message.channel) or "?"
+        with agenttrace.transaction(f"discord reply ({kind})", op="discord.reply"):
+            with agenttrace.agent("Catbot (Zoobotz)", content=False,
+                                  conversation_id=f"discord-{message.channel.id}",
+                                  **{"discord.kind": kind,
+                                     "discord.author": "bot" if message.author.bot else "human"}):
+                await self._respond(message, history)
+
+    async def _respond(self, message, history):
         async with self.busy:
             self.gate.record(message.channel.id, message.author.id, time.time())
             # Meet the Bots: people and bots can be tagged. The Zoo: bots only.
@@ -531,7 +544,9 @@ def main():
             sys.exit(f"Brain provider '{PROVIDER}' isn't available. Check ZOO_PROVIDER in .env.")
         # Same SENTRY_DSN as the server, tagged catbot.component=discord.
         # No local variables in error reports: they'd hold members' messages.
-        if metrics.init_process("discord", local_variables=False):
+        # Every reply is traced as an agent run (metadata only, never text).
+        if metrics.init_process("discord", local_variables=False,
+                                traces_rate=_num("SENTRY_DISCORD_TRACES_RATE", 1.0)):
             import sentry_sdk
             sentry_sdk.set_tag("zoo.model", f"{PROVIDER}/{MODEL}")
     bot.run(TOKEN, log_handler=None)

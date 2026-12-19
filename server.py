@@ -45,6 +45,7 @@ from obsidian_store import ObsidianStore
 from youtube_watch import parse_channels, check_live
 import netmap
 import webfetch
+import agenttrace
 import auth
 
 # Console stays CALM (warnings only — a scrolling wall of INFO once made the
@@ -118,8 +119,13 @@ if SENTRY_DSN:
 
     def _sentry_traces_sampler(ctx):
         scope = ctx.get("asgi_scope") or {}
-        if scope.get("path", "") in SENTRY_IGNORE_PATHS:
+        path = scope.get("path", "")
+        if path in SENTRY_IGNORE_PATHS:
             return 0.0
+        # one chat = one agent run in Sentry's Agents view; they're low volume,
+        # so trace them all (a 20% sample would hide 4 of every 5 conversations)
+        if path == "/api/chat":
+            return float(os.getenv("SENTRY_CHAT_TRACES_RATE", "1.0") or 1.0)
         return float(os.getenv("SENTRY_TRACES_RATE", "0.2") or 0.2)
 
     sentry_sdk.init(
@@ -502,7 +508,12 @@ def handle_run_blocks(reply: str, voice: bool = False) -> str:
     admin command just yields a note instead of silently running."""
     def _do(match):
         cmd = match.group(1).strip()
-        res = run_command(cmd, source="voice" if voice else "chat")
+        with agenttrace.tool("terminal", "Run a shell command on Anna's PC (permission-gated)",
+                             arguments={"command": cmd}) as t:
+            res = run_command(cmd, source="voice" if voice else "chat")
+            t.result(res.get("output") if res.get("ok") else None,
+                     ok=bool(res.get("ok")), exit=res.get("exit"),
+                     refused=bool(res.get("refused")))
         if res.get("ok"):
             if voice:      # spoken: don't read raw stdout aloud
                 code = res["exit"]
@@ -1151,6 +1162,23 @@ async def status():
 
 @app.post("/api/chat")
 async def chat(req: ChatRequest):
+    # One chat turn = one agent run in Sentry (invoke_agent span); the model
+    # calls and tool calls inside _chat become its children. Metadata only
+    # unless SENTRY_AI_CONTENT=1 (see agenttrace.py).
+    with agenttrace.agent("Catbot", user_text=req.message,
+                          **{"catbot.voice": bool(req.voice),
+                             "catbot.code_mode": bool(code_mode["on"])}) as run:
+        result = await _chat(req)
+        if isinstance(result, dict):
+            agenttrace.agent_output(run, result.get("reply", ""))
+            run.set_data("catbot.provider", result.get("provider"))
+            run.set_data("gen_ai.request.model", result.get("model"))
+        else:
+            run.set_status("internal_error")
+        return result
+
+
+async def _chat(req: ChatRequest):
     t_chat = time.monotonic()
     # Terminal permission is a control word — handled in code, before the LLM,
     # so it can never be faked or missed by a model roleplaying.
@@ -1250,7 +1278,10 @@ async def chat(req: ChatRequest):
                 break
             chunks = []
             for q in queries:
-                found = await asyncio.to_thread(run_web_search, q)
+                with agenttrace.tool("web_search", "Search the web (DuckDuckGo)",
+                                     arguments={"query": q}) as t:
+                    found = await asyncio.to_thread(run_web_search, q)
+                    t.result(found, ok=not found.startswith(("(search failed", "(no results")))
                 chunks.append(f"SEARCH RESULTS for '{q}':\n{found}")
             results = "\n\n".join(chunks)
             followup = build_messages(req)
@@ -1269,7 +1300,14 @@ async def chat(req: ChatRequest):
             urls = [u.strip().split()[0] for u in FETCH_RE.findall(reply)[:3] if u.strip()]
             if not urls:
                 break
-            pages = [await asyncio.to_thread(webfetch.as_context, u) for u in urls]
+            pages = []
+            for u in urls:
+                host = urllib.parse.urlsplit(u).hostname or "?"
+                with agenttrace.tool("web_fetch", "Open one public web page and read its text",
+                                     arguments={"url": u}, host=host) as t:
+                    page = await asyncio.to_thread(webfetch.as_context, u)
+                    t.result(page, ok="couldn't open it" not in page[:300])
+                pages.append(page)
             logger.info(f"web fetch: {len(urls)} page(s)")
             followup = build_messages(req)
             followup.append({"role": "assistant", "content": reply})
@@ -1292,7 +1330,10 @@ async def chat(req: ChatRequest):
                 break
             chunks = []
             for spec in requests:
-                data = await asyncio.to_thread(netmap.run, spec)
+                with agenttrace.tool("net_map", "Scan Anna's home network (read-only)",
+                                     command=spec.split()[0] if spec.split() else "?") as t:
+                    data = await asyncio.to_thread(netmap.run, spec)
+                    t.result(None, ok=not (isinstance(data, dict) and data.get("error")))
                 chunks.append(netmap.as_context(spec, data))
             followup = build_messages(req)
             followup.append({"role": "assistant", "content": reply})

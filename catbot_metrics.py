@@ -20,9 +20,11 @@ DSN = os.getenv("SENTRY_DSN", "").split("#")[0].strip()
 ENABLED = bool(DSN)
 
 
-def init_process(component: str, local_variables: bool = True) -> bool:
-    """Initialize Sentry for a non-web Catbot process. Tracing is off — these
-    processes serve no requests, so metrics and errors are the whole point.
+def init_process(component: str, local_variables: bool = True,
+                 traces_rate: float = 0.0) -> bool:
+    """Initialize Sentry for a non-web Catbot process. Tracing is off by
+    default — these processes serve no requests — but an agent process like
+    the Discord bot passes traces_rate so its replies show up as agent runs.
 
     local_variables=False keeps stack-frame variables out of error reports.
     Use it where locals hold other people's words (the Discord bot's chat
@@ -36,7 +38,7 @@ def init_process(component: str, local_variables: bool = True) -> bool:
             send_default_pii=os.getenv("SENTRY_SEND_PII", "0").strip()
             in ("1", "true", "yes"),
             enable_logs=True,
-            traces_sample_rate=0.0,
+            traces_sample_rate=traces_rate,   # >0 only for agent processes (Discord)
             include_local_variables=local_variables,
         )
         sentry_sdk.set_tag("catbot.component", component)

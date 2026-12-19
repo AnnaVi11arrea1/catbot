@@ -18,6 +18,8 @@ import logging
 from typing import List, Dict, Optional
 import httpx
 
+import agenttrace   # Sentry gen_ai spans; no-op without SENTRY_DSN
+
 logger = logging.getLogger("catbot.providers")
 
 TIMEOUT = httpx.Timeout(300.0, connect=10.0)
@@ -79,7 +81,12 @@ class OllamaProvider(Provider):
                 payload.pop("think", None)
                 r = await client.post(f"{self.host}/api/chat", json=payload)
             r.raise_for_status()
-            return strip_thinking(r.json()["message"]["content"])
+            data = r.json()
+            agenttrace.report(response_model=data.get("model"),
+                              input_tokens=data.get("prompt_eval_count"),
+                              output_tokens=data.get("eval_count"),
+                              finish_reason=data.get("done_reason"))
+            return strip_thinking(data["message"]["content"])
 
 
 class AnthropicProvider(Provider):
@@ -93,7 +100,10 @@ class AnthropicProvider(Provider):
         return bool(self.key)
 
     async def list_models(self) -> List[str]:
-        return [self.default_model, "claude-opus-4-8", "claude-haiku-4-5-20251001"]
+        # current generation (Dec 2026): Sonnet 5.5 everyday, Opus 5.5 for hard
+        # problems, Haiku 5.5 cheap and fast. ANTHROPIC_MODEL stays first.
+        current = ["claude-sonnet-5-5", "claude-opus-5-5", "claude-haiku-5-5"]
+        return [self.default_model] + [m for m in current if m != self.default_model]
 
     async def chat(self, messages, model=None, tools=None) -> str:
         system = "\n".join(m["content"] for m in messages if m["role"] == "system")
@@ -122,6 +132,14 @@ class AnthropicProvider(Provider):
                                       json=payload, headers=headers)
                 r.raise_for_status()
                 data = r.json()
+                u = data.get("usage") or {}
+                agenttrace.report(
+                    response_model=data.get("model"), response_id=data.get("id"),
+                    input_tokens=(u.get("input_tokens") or 0)
+                    + (u.get("cache_read_input_tokens") or 0)
+                    + (u.get("cache_creation_input_tokens") or 0),
+                    output_tokens=u.get("output_tokens"),
+                    finish_reason=data.get("stop_reason"))
                 if data.get("stop_reason") != "pause_turn":
                     break
                 payload["messages"] = convo + [
@@ -153,7 +171,14 @@ class OpenAICompatProvider(Provider):
             r = await client.post(f"{self.base_url}/chat/completions",
                                   json=payload, headers=headers)
             r.raise_for_status()
-            return r.json()["choices"][0]["message"]["content"].strip()
+            data = r.json()
+            u = data.get("usage") or {}
+            choice = data["choices"][0]
+            agenttrace.report(response_model=data.get("model"), response_id=data.get("id"),
+                              input_tokens=u.get("prompt_tokens"),
+                              output_tokens=u.get("completion_tokens"),
+                              finish_reason=choice.get("finish_reason"))
+            return choice["message"]["content"].strip()
 
 
 class GeminiProvider(Provider):
@@ -193,7 +218,17 @@ class GeminiProvider(Provider):
                 payload.pop("generationConfig", None)
                 r = await client.post(url, json=payload)
             r.raise_for_status()
-            candidates = r.json().get("candidates", [])
+            data = r.json()
+            u = data.get("usageMetadata") or {}
+            cands = data.get("candidates") or [{}]
+            agenttrace.report(
+                response_model=data.get("modelVersion") or mdl,
+                response_id=data.get("responseId"),
+                input_tokens=u.get("promptTokenCount"),
+                output_tokens=(u.get("candidatesTokenCount") or 0)
+                + (u.get("thoughtsTokenCount") or 0) if u else None,
+                finish_reason=cands[0].get("finishReason"))
+            candidates = data.get("candidates", [])
             if not candidates:
                 return "(Gemini returned no answer — possibly blocked by safety filters)"
             parts = candidates[0].get("content", {}).get("parts", [])
@@ -214,5 +249,5 @@ def build_providers() -> Dict[str, Provider]:
             "custom", "CUSTOM_API_KEY", "CUSTOM_MODEL",
             os.getenv("CUSTOM_MODEL", ""), os.getenv("CUSTOM_BASE_URL", "")),
     ]:
-        providers[p.name] = p
+        providers[p.name] = agenttrace.wrap_provider(p)   # one gen_ai.chat span per call
     return providers
